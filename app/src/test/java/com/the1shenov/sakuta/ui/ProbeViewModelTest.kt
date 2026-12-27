@@ -45,6 +45,8 @@ class ProbeViewModelTest {
         val recoveredEntry = ProbeEntryEntity(id = 1L, amountMinor = 1700L, createdAtEpochMs = 1L)
         val dao = object : ProbeEntryDao {
             override suspend fun insert(entry: ProbeEntryEntity): Long = 1L
+            override suspend fun insertAll(entries: List<ProbeEntryEntity>) = Unit
+            override suspend fun deleteAll() = Unit
             override suspend fun getAll(): List<ProbeEntryEntity> = listOf(recoveredEntry)
             override fun observeAll(): Flow<List<ProbeEntryEntity>> = flow {
                 attempt += 1
@@ -80,6 +82,8 @@ class ProbeViewModelTest {
         val neverEmitted = MutableSharedFlow<List<ProbeEntryEntity>>()
         val dao = object : ProbeEntryDao {
             override suspend fun insert(entry: ProbeEntryEntity): Long = 1L
+            override suspend fun insertAll(entries: List<ProbeEntryEntity>) = Unit
+            override suspend fun deleteAll() = Unit
             override suspend fun getAll(): List<ProbeEntryEntity> = emptyList()
             override fun observeAll(): Flow<List<ProbeEntryEntity>> = neverEmitted
         }
@@ -108,6 +112,8 @@ class ProbeViewModelTest {
                 return insertGate.await()
             }
 
+            override suspend fun insertAll(entries: List<ProbeEntryEntity>) = Unit
+            override suspend fun deleteAll() = Unit
             override suspend fun getAll(): List<ProbeEntryEntity> = emptyList()
             override fun observeAll(): Flow<List<ProbeEntryEntity>> = flow { emit(emptyList()) }
         }
@@ -143,6 +149,8 @@ class ProbeViewModelTest {
                 throw CancellationException("Cancelled")
             }
 
+            override suspend fun insertAll(entries: List<ProbeEntryEntity>) = Unit
+            override suspend fun deleteAll() = Unit
             override suspend fun getAll(): List<ProbeEntryEntity> = emptyList()
             override fun observeAll(): Flow<List<ProbeEntryEntity>> = flow { emit(emptyList()) }
         }
@@ -174,6 +182,8 @@ class ProbeViewModelTest {
                 return 1L
             }
 
+            override suspend fun insertAll(entries: List<ProbeEntryEntity>) = Unit
+            override suspend fun deleteAll() = Unit
             override suspend fun getAll(): List<ProbeEntryEntity> = emptyList()
             override fun observeAll(): Flow<List<ProbeEntryEntity>> = flow { emit(emptyList()) }
         }

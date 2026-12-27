@@ -12,6 +12,7 @@ lifecycle = "2.11.1"
 composeBom = "2026.12.00"
 room = "2.8.5"
 coroutines = "1.11.0"
+poi = "5.5.1"
 
 # Tests
 junit = "4.13.2"
@@ -35,6 +36,7 @@ androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = 
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
+apache-poi = { group = "org.apache.poi", name = "poi", version.ref = "poi" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
