@@ -1,78 +1,61 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-27 (этап S0, после аудита `gpt-6.3-astra --effort high`)
+Последнее обновление: 2026-12-27 (этап S1, после аудита `gpt-6.3-astra --effort high` и исправления всех P0–P2)
 
-## 1. Цель этапа S0
-Подтвердить сборку, юнит-тесты (разбор суммы T02, Room DAO и ViewModel), lint и структуру минимального прототипа:
-один экран, ввод `17,00`, сохранение `1700` тыйынов через Room DAO, отображение из БД и чтение после перезапуска.
+## 1. Цель этапа S1
+Испытать на синтетике чтение выписок MBANK в форматах XLS (BIFF8) и XLSX (T03, T06, 10 МБ / 10 000 строк и соседние границы, даты 1900/1904, текстовый ID `000123`, запрет формул/макросов/внешних ссылок) и переносимый парольный контейнер резервной копии (T10: 15, 16, 32 МиБ, граница лимита, чистая установка, сохранность БД при ошибках). Зафиксировать версии, время, память и лимиты.
 
 ## 2. Среда исполнения
 - **Тип:** удалённая Linux VM (`Ubuntu 24.04`, `x86_64`, 4 CPU, 15 ГБ RAM, ~85 ГБ свободно).
-- **JDK:** OpenJDK `21.0.13.0.3` (`/usr/lib/jvm/java-21-openjdk-amd64`), компиляция под JVM 17 (`sourceCompatibility = 17`, `targetCompatibility = 17`, `kotlin.compilerOptions.jvmTarget = JVM_17`).
-- **Android SDK:** `/opt/android-sdk` — `platforms/android-34..37.2`, `build-tools/33.0.2..36.0.0`, `platform-tools`, `cmdline-tools/latest`.
-- **Эмулятор / Redmi:** недоступны на удалённой VM (`/dev/kvm` отсутствует, физического телефона нет). Проверки на устройстве помечены как пропущенные (не равны успеху).
+- **JDK:** OpenJDK `21.0.13.0.3` (таргет JVM 17).
+- **Android SDK:** `/opt/android-sdk` (`platforms/android-34..37.2`, `build-tools/36.0.0`).
+- **Эмулятор / Redmi:** недоступны на VM (S0 подтверждён владельцем на Redmi Note 14 Pro 4G; замеры памяти/времени ниже — JVM/Robolectric, реальный пик ART/RSS и латентность KDF на Redmi будут перепроверены на этапе S5).
 
-## 3. Закреплённые версии
-- **Gradle Wrapper:** `9.9.4-bin`
-  - `distributionSha256Sum`: `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`
-  - `gradle-wrapper.jar` SHA-256: `621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8`
-- **AGP:** `9.5.3` (built-in Kotlin), `compileSdk = 37` (`compileSdkMinor = 2`), `minSdk = 26`, `targetSdk = 36`
-- **Kotlin / Compose Compiler plugin:** `2.5.0`
-- **KSP:** `2.3.16`
-- **Compose BOM:** `2026.12.00` (Material 3)
-- **Room:** `2.8.5` (`exportSchema = true`, `app/schemas/com.the1shenov.sakuta.data.SakutaDatabase/1.json`, без destructive migration)
-- **Coroutines:** `1.11.0`, **JUnit:** `4.13.2`, **Robolectric:** `4.18.1`
-- **applicationId:** `com.the1shenov.sakuta` (debug: `com.the1shenov.sakuta.debug`), `versionCode = 1`, `versionName = 0.0.1-s0`
+## 3. Закреплённые версии (S0 + S1)
+- **Gradle Wrapper:** `9.9.4-bin` (`distributionSha256Sum`: `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`)
+- **AGP:** `9.5.3`, **Kotlin / Compose:** `2.5.0`, **KSP:** `2.3.16`, **Compose BOM:** `2026.12.00`, **Room:** `2.8.5`
+- **XLS (BIFF8):** `org.apache.poi:poi:5.5.1` (только HSSF/POIFS, **без** `poi-ooxml`/StAX/xmlbeans — совместимо с Android D8, +3 МБ к debug APK).
+- **XLSX:** собственный потоковый парсер `XlsxStreamingReader` на стандартных `java.util.zip.ZipInputStream` + hardened `SAXParser` (0 внешних зависимостей).
+- **Шифрованный контейнер (T10):** `BackupContainer` (магия `SKTB`, версия `1`) на стандартном Android JCA/Conscrypt: `PBKDF2WithHmacSHA256` (базовый уровень S1: 210 000 итераций, соль 16 байт, 256-бит ключ; совместим с повышением до 600 000 после замера на Redmi) + потоковый `AES/GCM/NoPadding` (блоки 64 КиБ, 128-бит тег, AAD = заголовок 52 Б + индекс блока + флаг финала). Без привязки к Keystore телефона.
 
-## 4. Принятые решения и итоги аудита
-- Репозиторий: `the1shenov/Sakuta`, ветка `s0/prototype`. `the1shenov/Lotm` не изменялся.
-- В `settings.gradle.kts` и `app/build.gradle.kts` (для Robolectric) добавлено официальное зеркало Google для Maven Central (`https://maven-central.storage-download.googleapis.com/maven2`), так как `repo1.maven.org` возвращает HTTP 429 с этой VM.
-- В манифесте нет `INTERNET`; `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` исключает все 9 доменов (`root`, `file`, `database`, `sharedpref`, `external`, `device_root`, `device_file`, `device_database`, `device_sharedpref`) в `<cloud-backup>` и `<device-transfer>` (проверено в `res/xml/data_extraction_rules.xml` внутри APK через `aapt2 dump xmltree`).
-- `MoneyParser` — чистый Kotlin (`Long`, без `Float`/`Double`), покрывает S0 и T02.
-- **Аудит Codex CLI (`gpt-6.3-astra`, `--effort high`, `--sandbox read-only`, `--no-subagents`):**
-  - T02 принят (дополнительно проверено 10 009 значений, граничные переполнения и `Long.MIN_VALUE`).
-  - Найдены и исправлены:
-    - P1: ошибка чтения `dao.observeAll()` больше не завершает `stateIn` — добавлены `EntriesLoadState` (`Loading`, `Loaded`, `ReadError`), `onStart`, `catch` и `onRetryReadClick()`.
-    - P1: ввод не стирается при завершении предыдущего сохранения (`inputVersion` в `ProbeViewModel` + `enabled = !state.isSaving` у поля).
-    - P2: `CancellationException` пробрасывается дальше и не превращается в `SaveFailed`.
-    - P2: в `data_extraction_rules.xml` добавлены домены `device_*`.
-    - P3: экран `ProbeScreen` переведён на общий `LazyColumn` (прокручивается при 200% и открытой клавиатуре), в `MoneyParser` добавлен `U+2009`, расширены тесты (`MoneyParserTest` и новый `ProbeViewModelTest`).
+## 4. Лимиты и замеры S1 (JVM / OpenJDK 21 / Robolectric SDK 35)
+- **Лимиты импорта (`ImportLimits`):**
+  - `maxFileBytes`: `10 MiB` (10 485 760 Б; 10 MiB проходит, 10 MiB + 1 Б отклоняется)
+  - `maxDecompressedBytes`: `64 MiB`
+  - `maxZipEntries`: `128`, `maxSheets`: `16`, `maxRowsPerSheet`: `10 000` (10 000 проходит, 10 001 отклоняется), `maxCellsPerRow`: `64`, `maxTotalCells`: `500 000`, `maxSharedStrings`: `100 000`, `maxCellTextLength`: `4 096`
+- **Лимиты контейнера (`BackupLimits`, симметричная проверка на записи и чтении):**
+  - `maxPayloadBytes`: `32 MiB` (33 554 432 Б; 32 MiB проходит, 32 MiB + 1 Б отклоняется)
+  - `chunkSizeBytes`: `64 KiB` (допустимо `4 KiB..1 MiB`), `kdfIterations`: `210 000` (допустимо `100 000..2 000 000`), `freeSpaceSafetyMarginBytes`: `1 MiB`
 
-## 5. Ключевые файлы S0
-- `AGENTS.md`, `STATUS.md`, `.gitignore`
-- `gradle/libs.versions.toml`, `gradle/wrapper/gradle-wrapper.properties`, `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`
-- `app/src/main/AndroidManifest.xml`, `app/src/main/res/xml/data_extraction_rules.xml`
-- `app/src/main/java/com/the1shenov/sakuta/domain/MoneyParser.kt`
-- `app/src/main/java/com/the1shenov/sakuta/data/{ProbeEntryEntity,ProbeEntryDao,SakutaDatabase}.kt`
-- `app/schemas/com.the1shenov.sakuta.data.SakutaDatabase/1.json`
-- `app/src/main/java/com/the1shenov/sakuta/{SakutaApp.kt,ui/MainActivity.kt,ui/ProbeViewModel.kt,ui/SakutaTheme.kt}`
-- `app/src/test/java/com/the1shenov/sakuta/{domain/MoneyParserTest.kt,data/ProbeEntryDaoTest.kt,ui/ProbeViewModelTest.kt}`
-- `app/src/androidTest/java/com/the1shenov/sakuta/data/ProbeEntryDaoAndroidTest.kt`
+| Сценарий (синтетика, JVM) | Размер | Время | Дельта кучи JVM* | Результат |
+|---|---:|---:|---:|---|
+| XLSX 10 000 строк | 241 970 Б (3,01 МиБ расп.) | 1 152 мс | 64,91 МиБ | Успешно |
+| XLS BIFF8 10 000 строк | 1 606 144 Б | 556 мс | 83,00 МиБ | Успешно |
+| Контейнер 15 МиБ (поток) | 15 732 532 Б | шифр 413 мс / дешифр 184 мс | 8,74 МиБ | SHA-256 совпал |
+| Контейнер 16 МиБ (поток) | 16 781 364 Б | шифр 270 мс / дешифр 152 мс | 10,96 МиБ | SHA-256 совпал |
+| Контейнер 32 МиБ (поток) | 33 562 676 Б | шифр 348 мс / дешифр 227 мс | 46,32 МиБ | SHA-256 совпал |
+
+*\*Примечание: в таблице приведена дельта занятой кучи JVM (`afterUsed - beforeUsed` до сборки мусора), а не точный пик RSS на Android ART. Крупный логический снимок Room на полной схеме будет испытан повторно в S4 (T14) и на Redmi в S5.*
+
+## 5. Итоги аудита `gpt-6.3-astra --effort high` и внесённые исправления
+- **P0.1 (подвалы/обороты):** строка с валидной датой никогда не пропускается как подвал; метка подвала проверяется строго по первой ячейке; добавлена проверка заявленных оборотов (`Итого обороты`).
+- **P0.2 (счета/валюта/заголовки):** запрещено смешение разных счетов, дубли столбцов, непустые листы без заголовка и любые иностранные 3-буквенные ISO-валюты (не только фиксированный список); при повторном заголовке валюта проверяется заново; валюта проверяется и в итоговых строках.
+- **P0.3 (строгий JSON снимка):** заменён `org.json` на строгий целочисленный `StrictJsonParser`, который отклоняет `1.5`, `1700.9`, переполнение `Long`, `id <= 0`, дубли `id` и лишний текст после `}` до начала транзакции Room.
+- **P1.1–P1.6:** добавлены проверка ZIP EOCD (усечённый архив), запрет дублей путей и данных в каталогах, гарантированный запрет `<!DOCTYPE`/`<!ENTITY` + `EntityResolver`, проверка всех `.rels` (включая листы) и `[Content_Types].xml`, рекурсивная проверка OLE2 VBA, лимиты `maxTotalCells`/`maxSharedStrings` и масштаба `BigDecimal`, привязка пересечений к счёту с явным статусом `CONFLICT` и точной проверкой научной записи (сохраняя `PAYE-1`), атомарный экспорт через временный файл и симметричная проверка `BackupLimits`.
+- **P2:** исправлена верхняя граница дат 1904 года (`2_957_003` = `9999-12-31`).
 
 ## 6. Команды и результаты
 | Проверка | Среда | Код выхода | Успешно | Провалено | Пропущено |
 |---|---|---:|---:|---:|---:|
-| `./gradlew --version` | Linux VM | 0 | — | — | — |
-| `./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest` | JVM / Robolectric (SDK 35) | 0 | 10 | 0 | 0 |
+| `./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest` | JVM / Robolectric (SDK 35) | 0 | 18 | 0 | 0 |
 | `./gradlew :app:connectedDebugAndroidTest` | Эмулятор / Redmi | — | 0 | 0 | 1 (нет устройства/KVM) |
 
-- Юнит-тесты (10/10): `MoneyParserTest` (4/4), `ProbeEntryDaoTest` (1/1 — запись `1700` тыйынов, чтение `Flow`, переоткрытие файловой БД SQLite), `ProbeViewModelTest` (5/5 — ошибка чтения и retry, ввод до первой эмиссии DAO, сохранение нового ввода во время записи, отмена корутины, ошибка записи с повтором).
-- Lint (`:app:lintDebug`): 0 ошибок, 3 информационных предупреждения (`OldTargetApi`, `ObsoleteSdkInt` для `mipmap-anydpi-v26`, `MonochromeLauncherIcon`).
+- Тесты (18/18): `MoneyParserTest` (4), `ProbeEntryDaoTest` (1), `ProbeViewModelTest` (5), `MbankImportT03T06Test` (6 — T03, T06, лимиты 10 МБ / 10 000 строк, регрессии аудита), `BackupContainerT10Test` (2 — T10 15/16/32 МиБ, чистая установка, все отказы без порчи БД).
+- Lint: 0 ошибок.
 
 ## 7. Артефакт APK
-- **Путь:** `app/build/outputs/apk/debug/app-debug.apk` (14 МБ)
-- **SHA-256:** `4de274dac605f1cd78273a5196073210c836e2a46926b3bcf722c51510d1f901`
-- **apksigner verify:** `Verifies` (v2 scheme, 1 debug signer)
-- **application-id:** `com.the1shenov.sakuta.debug`
-- **version-code:** `1`
-- **permissions:** только `com.the1shenov.sakuta.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (`INTERNET` отсутствует).
-- **CI (GitHub Actions):** добавлен `.github/workflows/android-debug.yml` (`ubuntu-latest`, `contents: read`, actions по SHA, без ключей подписи, публикация `sakuta-debug-apk` и `sakuta-reports` в Artifacts).
-- **Дизайн-тема:** тёмная по умолчанию (`#000000` фон, `#FFFFFF` текст, `#D32F2F` акцент с контрастом 4,99:1, нейтральные серые карточки/подписи).
+- **Путь:** `app/build/outputs/apk/debug/app-debug.apk` (17 МБ)
+- **SHA-256:** `216a2107cc945e8a64a68845196827797bf5ac8001a8b547d0689b609079b312`
 
-## 8. Блокеры и следующее действие
-- **Блокер для полной приёмки S0:** на удалённой VM нет подключённого Redmi и нет `/dev/kvm`, поэтому установка APK, запуск и проверка перезапуска процесса на реальном телефоне не выполнены (статус: *пропущено*).
-- **Ручная проверка на Redmi (офлайн, синтетика):**
-  1. Скачать `sakuta-debug-apk` из GitHub Actions (или собрать локально) и установить `app-debug.apk` (`com.the1shenov.sakuta.debug`).
-  2. Ввести `17,00` и нажать «Сохранить» → должна появиться одна запись `17,00 сом` (`1700 тыйынов · #1`).
-  3. Принудительно остановить приложение в настройках Android (без очистки данных) и открыть снова → та же запись `17,00 сом` (`1700 тыйынов · #1`) на месте, дублей нет.
-- **Следующее действие:** после публикации PR скачать debug APK на Redmi для проверки S0 и перейти к этапу **S1** (испытания XLS/XLSX и защищённого паролем контейнера на синтетике: T03, T06, T10).
+## 8. Следующее действие
+Запушить `s1/import-backup-spike`, открыть PR #2 по S1 и после влития перейти к этапу **S2** (полная схема Room журнала, расчёты, связи, миграции и тесты DAO: T01, T02, T04–T05, T07–T09).

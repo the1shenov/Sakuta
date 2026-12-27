@@ -10,6 +10,12 @@ interface ProbeEntryDao {
     @Insert
     suspend fun insert(entry: ProbeEntryEntity): Long
 
+    @Insert
+    suspend fun insertAll(entries: List<ProbeEntryEntity>)
+
+    @Query("DELETE FROM s0_probe_entries")
+    suspend fun deleteAll()
+
     @Query("SELECT * FROM s0_probe_entries ORDER BY id DESC")
     fun observeAll(): Flow<List<ProbeEntryEntity>>
 
