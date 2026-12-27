@@ -1,6 +1,5 @@
 package com.the1shenov.sakuta.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -11,34 +10,44 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF1B6B3A),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFA7F3BD),
-    onPrimaryContainer = Color(0xFF00210D),
-    background = Color(0xFFF8FAF7),
-    onBackground = Color(0xFF191C1A),
-    surface = Color(0xFFF8FAF7),
-    onSurface = Color(0xFF191C1A),
-    surfaceVariant = Color(0xFFDEE5DC),
-    onSurfaceVariant = Color(0xFF414942),
-    error = Color(0xFFB3261E),
-    onError = Color(0xFFFFFFFF),
+// Dark-first Sakuta palette: true black base, crisp white text, crimson red accent, neutral grays.
+// Contrast ratios checked for WCAG AA (>= 4.5:1 normal text, >= 3:1 large text).
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFD32F2F),            // Crimson red accent (4.99:1 with white text)
+    onPrimary = Color(0xFFFFFFFF),          // White on red (>= 4.5:1)
+    primaryContainer = Color(0xFF4A1214),
+    onPrimaryContainer = Color(0xFFFFDAD6),
+    secondary = Color(0xFFBDBDBD),          // Light gray secondary
+    onSecondary = Color(0xFF121212),
+    background = Color(0xFF000000),         // True black
+    onBackground = Color(0xFFFFFFFF),       // White text
+    surface = Color(0xFF000000),            // True black
+    onSurface = Color(0xFFFFFFFF),
+    surfaceContainer = Color(0xFF141414),   // Elevated gray-black card
+    surfaceContainerHigh = Color(0xFF1C1C1C),
+    surfaceVariant = Color(0xFF1E1E1E),     // Card / field container gray
+    onSurfaceVariant = Color(0xFFB3B3B3),   // Gray secondary text (>= 9:1 on #000/#141414)
+    outline = Color(0xFF525252),            // Subtle gray border
+    error = Color(0xFFFF6B6B),
+    onError = Color(0xFF1F0000),
 )
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFF7AD999),
-    onPrimary = Color(0xFF003919),
-    primaryContainer = Color(0xFF005226),
-    onPrimaryContainer = Color(0xFFA7F3BD),
-    background = Color(0xFF111412),
-    onBackground = Color(0xFFE1E3DF),
-    surface = Color(0xFF111412),
-    onSurface = Color(0xFFE1E3DF),
-    surfaceVariant = Color(0xFF414942),
-    onSurfaceVariant = Color(0xFFC1C9BF),
-    error = Color(0xFFF2B8B5),
-    onError = Color(0xFF601410),
+private val LightColors = lightColorScheme(
+    primary = Color(0xFFC62828),            // Deep red accent (>= 5.6:1 with white)
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFFFDAD6),
+    onPrimaryContainer = Color(0xFF410002),
+    secondary = Color(0xFF4A4A4A),
+    onSecondary = Color(0xFFFFFFFF),
+    background = Color(0xFFFAFAFA),
+    onBackground = Color(0xFF111111),
+    surface = Color(0xFFFAFAFA),
+    onSurface = Color(0xFF111111),
+    surfaceVariant = Color(0xFFEAEAEA),
+    onSurfaceVariant = Color(0xFF525252),
+    outline = Color(0xFF767676),
+    error = Color(0xFFB71C1C),
+    onError = Color(0xFFFFFFFF),
 )
 
 private val SakutaTypography = Typography(
@@ -61,7 +70,7 @@ private val SakutaTypography = Typography(
 
 @Composable
 fun SakutaTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     MaterialTheme(

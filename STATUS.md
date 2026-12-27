@@ -61,16 +61,18 @@
 
 ## 7. Артефакт APK
 - **Путь:** `app/build/outputs/apk/debug/app-debug.apk` (14 МБ)
-- **SHA-256:** `acb3fbb3c12f2f099ad91d3cdb58abcf403cf64a49a936352bd90aa0b8060fa1`
+- **SHA-256:** `4de274dac605f1cd78273a5196073210c836e2a46926b3bcf722c51510d1f901`
 - **apksigner verify:** `Verifies` (v2 scheme, 1 debug signer)
 - **application-id:** `com.the1shenov.sakuta.debug`
 - **version-code:** `1`
 - **permissions:** только `com.the1shenov.sakuta.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (`INTERNET` отсутствует).
+- **CI (GitHub Actions):** добавлен `.github/workflows/android-debug.yml` (`ubuntu-latest`, `contents: read`, actions по SHA, без ключей подписи, публикация `sakuta-debug-apk` и `sakuta-reports` в Artifacts).
+- **Дизайн-тема:** тёмная по умолчанию (`#000000` фон, `#FFFFFF` текст, `#D32F2F` акцент с контрастом 4,99:1, нейтральные серые карточки/подписи).
 
 ## 8. Блокеры и следующее действие
 - **Блокер для полной приёмки S0:** на удалённой VM нет подключённого Redmi и нет `/dev/kvm`, поэтому установка APK, запуск и проверка перезапуска процесса на реальном телефоне не выполнены (статус: *пропущено*).
 - **Ручная проверка на Redmi (офлайн, синтетика):**
-  1. Установить `app-debug.apk` (`com.the1shenov.sakuta.debug`).
+  1. Скачать `sakuta-debug-apk` из GitHub Actions (или собрать локально) и установить `app-debug.apk` (`com.the1shenov.sakuta.debug`).
   2. Ввести `17,00` и нажать «Сохранить» → должна появиться одна запись `17,00 сом` (`1700 тыйынов · #1`).
   3. Принудительно остановить приложение в настройках Android (без очистки данных) и открыть снова → та же запись `17,00 сом` (`1700 тыйынов · #1`) на месте, дублей нет.
-- **Следующее действие:** после вашего согласия запушить `s0/prototype` в `the1shenov/Sakuta` и открыть PR (либо сразу переходить к S1 — испытаниям XLS/XLSX и парольного контейнера на синтетике).
+- **Следующее действие:** после публикации PR скачать debug APK на Redmi для проверки S0 и перейти к этапу **S1** (испытания XLS/XLSX и защищённого паролем контейнера на синтетике: T03, T06, T10).
