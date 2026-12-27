@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sakuta</string>
+    <string name="s0_title">Sakuta · S0</string>
+    <string name="amount_label">Сумма, сом</string>
+    <string name="save">Сохранить</string>
+    <string name="saved_from_db">Из базы</string>
+    <string name="empty_list">Пока ничего не сохранено</string>
+    <string name="error_empty">Введите сумму</string>
+    <string name="error_format">Неверный формат суммы</string>
+    <string name="error_fraction">Не больше двух знаков после запятой</string>
+    <string name="error_zero">Сумма должна быть больше нуля</string>
+    <string name="error_overflow">Слишком большая сумма</string>
+    <string name="error_save">Не удалось сохранить</string>
+    <string name="loading_db">Загрузка из базы…</string>
+    <string name="error_read_db">Не удалось прочитать базу</string>
+    <string name="retry">Повторить</string>
+</resources>
