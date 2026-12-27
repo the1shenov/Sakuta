@@ -1,61 +1,45 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-27 (этап S1, после аудита `gpt-6.3-astra --effort high` и исправления всех P0–P2)
+Последнее обновление: 2026-12-27 (этап S2, после аудита `gpt-6.3-astra --effort high` и исправления всех P0–P2)
 
-## 1. Цель этапа S1
-Испытать на синтетике чтение выписок MBANK в форматах XLS (BIFF8) и XLSX (T03, T06, 10 МБ / 10 000 строк и соседние границы, даты 1900/1904, текстовый ID `000123`, запрет формул/макросов/внешних ссылок) и переносимый парольный контейнер резервной копии (T10: 15, 16, 32 МиБ, граница лимита, чистая установка, сохранность БД при ошибках). Зафиксировать версии, время, память и лимиты.
+## 1. Цель этапа S2
+Реализовать ядро журнала (чистый `domain/` без Android/Room/Excel), полную схему Room v2 со всеми сущностями из AGENTS.md §3, внешними ключами и индексами, явную неразрушающую миграцию `MIGRATION_1_2` с экспортом `2.json`, транзакционный `LedgerRepository` (поколения, ревизии, версии, идемпотентные `Receipt`, архивация справочников, возвраты, связи `Allocation` и сверка) и пройти тесты DAO, миграции и сценарии T01, T02, T04–T05, T07–T09.
 
 ## 2. Среда исполнения
 - **Тип:** удалённая Linux VM (`Ubuntu 24.04`, `x86_64`, 4 CPU, 15 ГБ RAM, ~85 ГБ свободно).
 - **JDK:** OpenJDK `21.0.13.0.3` (таргет JVM 17).
 - **Android SDK:** `/opt/android-sdk` (`platforms/android-34..37.2`, `build-tools/36.0.0`).
-- **Эмулятор / Redmi:** недоступны на VM (S0 подтверждён владельцем на Redmi Note 14 Pro 4G; замеры памяти/времени ниже — JVM/Robolectric, реальный пик ART/RSS и латентность KDF на Redmi будут перепроверены на этапе S5).
+- **Эмулятор / Redmi:** недоступны на VM (S0 подтверждён на Redmi Note 14 Pro 4G; тесты S2 прогнаны на JVM / Robolectric SDK 35).
 
-## 3. Закреплённые версии (S0 + S1)
-- **Gradle Wrapper:** `9.9.4-bin` (`distributionSha256Sum`: `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b`)
-- **AGP:** `9.5.3`, **Kotlin / Compose:** `2.5.0`, **KSP:** `2.3.16`, **Compose BOM:** `2026.12.00`, **Room:** `2.8.5`
-- **XLS (BIFF8):** `org.apache.poi:poi:5.5.1` (только HSSF/POIFS, **без** `poi-ooxml`/StAX/xmlbeans — совместимо с Android D8, +3 МБ к debug APK).
-- **XLSX:** собственный потоковый парсер `XlsxStreamingReader` на стандартных `java.util.zip.ZipInputStream` + hardened `SAXParser` (0 внешних зависимостей).
-- **Шифрованный контейнер (T10):** `BackupContainer` (магия `SKTB`, версия `1`) на стандартном Android JCA/Conscrypt: `PBKDF2WithHmacSHA256` (базовый уровень S1: 210 000 итераций, соль 16 байт, 256-бит ключ; совместим с повышением до 600 000 после замера на Redmi) + потоковый `AES/GCM/NoPadding` (блоки 64 КиБ, 128-бит тег, AAD = заголовок 52 Б + индекс блока + флаг финала). Без привязки к Keystore телефона.
+## 3. Ключевые решения S2 и итоги аудита `gpt-6.3-astra --effort high`
+- **Чистота ядра:** `domain/` (`CheckedMoneyMath`, `LedgerModels`, `LedgerCalculator`, `ReconciliationEngine`, `MoneyParser`) имеет 0 импортов `android.*`, `androidx.*` и `org.apache.poi.*`.
+- **Схема Room v2 + `MIGRATION_1_2`:** 13 таблиц (включая `s0_probe_entries`), 10 внешних ключей `ON DELETE RESTRICT`, 18 индексов (включая уникальный `(row_id, posting_id)` в `allocations`), экспорт схемы в `app/schemas/com.the1shenov.sakuta.data.SakutaDatabase/2.json`. Миграция 1→2 проверена независимо в SQLite и через Room (`PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check` пуст, запись `1700` из S0 сохранена).
+- **Исправления по аудиту Astra 6.3 (`--effort high`):**
+  - **P0-01 (строгое «Сверено»):** запрещено `RECONCILED` при `statementOpeningMinor == null`, при `periodStart > periodEnd` и при наличии пропущенных (`SKIPPED`) финансовых строк; валюта и арифметика проверяются для всех строк (строка `USD` в `SKIPPED` откатывает всю транзакцию).
+  - **P0-02 (единая валидация операций):** импорт (`NEW`) и исторические операции проверяются общим валидатором; неясное положительное зачисление без явной классификации отклоняется; одиночные `TRANSFER`/`REFUND`/`FEE` запрещены.
+  - **P0-03 (транзакционная дедупликация T04):** `commitStatementImport` перепроверяет `bankId` внутри счёта через `findRowsByAccountAndBankId`, автоматически предотвращает дубли при повторе файла с новым `commandId` и сырым `decision = NEW`, и отклоняет конфликт по сумме/дате/валюте.
+  - **P0-04 (пересмотр зависимых сверок):** создание движений импортом, подтверждение `PENDING` и сдвиг начальной даты переводят все зависимые сверки (`period_end >= affectedDate`) в `STALE` в той же транзакции до записи новой сверки.
+  - **P1-01..P1-09:** полный версионированный length-prefixed `payloadHash` для всех команд; неизменяемый JSON-результат импорта в `ReceiptEntity`; обязательные `expectedGeneration`/`expectedRevision` на правках, отмене, импорте и сдвиге начала; защита подтверждённых `Allocation` при отмене; запрет пустых `Allocation` для `LINKED`/`DUPLICATE`; приоритет банковской `postedOn` при подтверждении `PENDING` (T08); проверка дат и категорий при редактировании; учёт существующих движений при сдвиге начала; валидация статусов `POSTED`/`CANCELLED`.
+  - **Расчёты и целостность:** независимые от порядка точные суммы через `BigInteger` с проверкой границ `Long`; исправлен пересчёт категории возврата при снятии категории у исходной покупки (`null` = «Без категории»); учёт ручных сверок при архивации/удалении счёта и очистка `settings.primary_account_id`; проверяемое сложение для `version`/`generation`/`revision`; добавлен тест позднего отката транзакции с последующим успешным повтором того же `commandId`.
 
-## 4. Лимиты и замеры S1 (JVM / OpenJDK 21 / Robolectric SDK 35)
-- **Лимиты импорта (`ImportLimits`):**
-  - `maxFileBytes`: `10 MiB` (10 485 760 Б; 10 MiB проходит, 10 MiB + 1 Б отклоняется)
-  - `maxDecompressedBytes`: `64 MiB`
-  - `maxZipEntries`: `128`, `maxSheets`: `16`, `maxRowsPerSheet`: `10 000` (10 000 проходит, 10 001 отклоняется), `maxCellsPerRow`: `64`, `maxTotalCells`: `500 000`, `maxSharedStrings`: `100 000`, `maxCellTextLength`: `4 096`
-- **Лимиты контейнера (`BackupLimits`, симметричная проверка на записи и чтении):**
-  - `maxPayloadBytes`: `32 MiB` (33 554 432 Б; 32 MiB проходит, 32 MiB + 1 Б отклоняется)
-  - `chunkSizeBytes`: `64 KiB` (допустимо `4 KiB..1 MiB`), `kdfIterations`: `210 000` (допустимо `100 000..2 000 000`), `freeSpaceSafetyMarginBytes`: `1 MiB`
+## 4. Ключевые файлы S2
+- `app/src/main/java/com/the1shenov/sakuta/domain/{CheckedMoneyMath,LedgerModels,LedgerCalculator,ReconciliationEngine}.kt`
+- `app/src/main/java/com/the1shenov/sakuta/data/{LedgerEntities,LedgerDaos,LedgerMappers,SakutaDatabase,LedgerRepository}.kt`
+- `app/schemas/com.the1shenov.sakuta.data.SakutaDatabase/2.json`
+- `app/src/test/java/com/the1shenov/sakuta/data/{SakutaMigrationAndDaoTest,LedgerScenariosT01ToT09Test}.kt`
 
-| Сценарий (синтетика, JVM) | Размер | Время | Дельта кучи JVM* | Результат |
-|---|---:|---:|---:|---|
-| XLSX 10 000 строк | 241 970 Б (3,01 МиБ расп.) | 1 152 мс | 64,91 МиБ | Успешно |
-| XLS BIFF8 10 000 строк | 1 606 144 Б | 556 мс | 83,00 МиБ | Успешно |
-| Контейнер 15 МиБ (поток) | 15 732 532 Б | шифр 413 мс / дешифр 184 мс | 8,74 МиБ | SHA-256 совпал |
-| Контейнер 16 МиБ (поток) | 16 781 364 Б | шифр 270 мс / дешифр 152 мс | 10,96 МиБ | SHA-256 совпал |
-| Контейнер 32 МиБ (поток) | 33 562 676 Б | шифр 348 мс / дешифр 227 мс | 46,32 МиБ | SHA-256 совпал |
-
-*\*Примечание: в таблице приведена дельта занятой кучи JVM (`afterUsed - beforeUsed` до сборки мусора), а не точный пик RSS на Android ART. Крупный логический снимок Room на полной схеме будет испытан повторно в S4 (T14) и на Redmi в S5.*
-
-## 5. Итоги аудита `gpt-6.3-astra --effort high` и внесённые исправления
-- **P0.1 (подвалы/обороты):** строка с валидной датой никогда не пропускается как подвал; метка подвала проверяется строго по первой ячейке; добавлена проверка заявленных оборотов (`Итого обороты`).
-- **P0.2 (счета/валюта/заголовки):** запрещено смешение разных счетов, дубли столбцов, непустые листы без заголовка и любые иностранные 3-буквенные ISO-валюты (не только фиксированный список); при повторном заголовке валюта проверяется заново; валюта проверяется и в итоговых строках.
-- **P0.3 (строгий JSON снимка):** заменён `org.json` на строгий целочисленный `StrictJsonParser`, который отклоняет `1.5`, `1700.9`, переполнение `Long`, `id <= 0`, дубли `id` и лишний текст после `}` до начала транзакции Room.
-- **P1.1–P1.6:** добавлены проверка ZIP EOCD (усечённый архив), запрет дублей путей и данных в каталогах, гарантированный запрет `<!DOCTYPE`/`<!ENTITY` + `EntityResolver`, проверка всех `.rels` (включая листы) и `[Content_Types].xml`, рекурсивная проверка OLE2 VBA, лимиты `maxTotalCells`/`maxSharedStrings` и масштаба `BigDecimal`, привязка пересечений к счёту с явным статусом `CONFLICT` и точной проверкой научной записи (сохраняя `PAYE-1`), атомарный экспорт через временный файл и симметричная проверка `BackupLimits`.
-- **P2:** исправлена верхняя граница дат 1904 года (`2_957_003` = `9999-12-31`).
-
-## 6. Команды и результаты
+## 5. Команды и результаты
 | Проверка | Среда | Код выхода | Успешно | Провалено | Пропущено |
 |---|---|---:|---:|---:|---:|
-| `./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest` | JVM / Robolectric (SDK 35) | 0 | 18 | 0 | 0 |
+| `./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest` | JVM / Robolectric (SDK 35) | 0 | 27 | 0 | 0 |
 | `./gradlew :app:connectedDebugAndroidTest` | Эмулятор / Redmi | — | 0 | 0 | 1 (нет устройства/KVM) |
 
-- Тесты (18/18): `MoneyParserTest` (4), `ProbeEntryDaoTest` (1), `ProbeViewModelTest` (5), `MbankImportT03T06Test` (6 — T03, T06, лимиты 10 МБ / 10 000 строк, регрессии аудита), `BackupContainerT10Test` (2 — T10 15/16/32 МиБ, чистая установка, все отказы без порчи БД).
+- Тесты (27/27): `MoneyParserTest` (4), `ProbeEntryDaoTest` (1), `ProbeViewModelTest` (5), `MbankImportT03T06Test` (6), `BackupContainerT10Test` (2), `SakutaMigrationAndDaoTest` (3 — миграция 1→2, FK/Receipt/версии/возвраты/архив/порядок сумм, откат транзакции при позднем сбое), `LedgerScenariosT01ToT09Test` (6 — T01, T04, T05, T07, T08, T09 + регрессии аудита).
 - Lint: 0 ошибок.
 
-## 7. Артефакт APK
+## 6. Артефакт APK
 - **Путь:** `app/build/outputs/apk/debug/app-debug.apk` (17 МБ)
-- **SHA-256:** `216a2107cc945e8a64a68845196827797bf5ac8001a8b547d0689b609079b312`
+- **SHA-256:** `30c098a2822bb14342e0790c0fe71e6f7413e3e13795f023f8b4fffce1f98bf0`
 
-## 8. Следующее действие
-Запушить `s1/import-backup-spike`, открыть PR #2 по S1 и после влития перейти к этапу **S2** (полная схема Room журнала, расчёты, связи, миграции и тесты DAO: T01, T02, T04–T05, T07–T09).
+## 7. Следующее действие
+Запушить `s2/ledger-core`, открыть PR #3 по S2 и после влития перейти к этапу **S3** (ручной ввод, «Главная» по референсу Lotm в чёрно-бело-красно-серой теме, «История», «Счета», настройки и аналитика: T11–T13).
