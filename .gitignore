@@ -8,9 +8,24 @@
 /captures/
 .externalNativeBuild/
 .cxx/
+
+# Signing keys, passwords, and secrets (never commit!)
 *.jks
 *.keystore
 *.p12
+*.pfx
+*.pem
+*.key
+*.pass
+*.b64
+.env
+.env.*
+keystore.properties
+signing.properties
+.sakuta-signing/
+*password*
+
+# Build artifacts and personal data
 *.apk
 *.aab
 *.xls
