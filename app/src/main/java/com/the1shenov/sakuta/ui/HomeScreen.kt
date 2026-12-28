@@ -1,8 +1,17 @@
 package com.the1shenov.sakuta.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -24,16 +34,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,10 +50,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.the1shenov.sakuta.data.HomeSection
@@ -53,36 +63,47 @@ import com.the1shenov.sakuta.domain.Account
 import com.the1shenov.sakuta.domain.AccountKind
 import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.ui.design.GlassIntensity
+import com.the1shenov.sakuta.ui.design.LiquidGlassSurface
+import com.the1shenov.sakuta.ui.design.LocalSakutaPalette
+import com.the1shenov.sakuta.ui.design.SakutaIcons
+import com.the1shenov.sakuta.ui.design.SakutaMotion
+import com.the1shenov.sakuta.ui.design.SakutaRadii
+import com.the1shenov.sakuta.ui.design.SakutaSpacing
+import com.the1shenov.sakuta.ui.design.pressScaleClickable
+import com.the1shenov.sakuta.ui.design.rememberAnimationsEnabled
+import com.the1shenov.sakuta.ui.design.tabular
 import java.time.LocalDate
 
 @Composable
 fun HomeScreen(
     state: SakutaUiState,
     onSelectAccountFilter: (String?) -> Unit,
+    onToggleHideBalances: () -> Unit,
     onStepMonth: (Int) -> Unit,
     onQuickAction: (OperationKind) -> Unit,
-    onOpenAccountsTab: () -> Unit,
     onOpenAllHistory: () -> Unit,
     onCreateFirstAccount: (name: String, kind: AccountKind, openingRaw: String, openingOn: LocalDate) -> Unit,
     onOpenSummaryHistory: (Set<OperationKind>, CategoryFilter) -> Unit,
     onOpenOperation: (String) -> Unit,
     onRetryLoad: () -> Unit,
 ) {
+    val palette = LocalSakutaPalette.current
     when {
         state.isLoading -> {
-            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-                Text("Загрузка журнала…", style = MaterialTheme.typography.bodyLarge)
+            Column(modifier = Modifier.fillMaxSize().padding(SakutaSpacing.lg)) {
+                Text("Загрузка журнала…", style = MaterialTheme.typography.bodyLarge, color = palette.secondaryText)
             }
         }
         state.loadError != null -> {
             Column(
-                modifier = Modifier.fillMaxSize().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize().padding(SakutaSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(SakutaSpacing.md),
             ) {
                 Text(
                     text = state.loadError,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = palette.primaryText,
                 )
                 OutlinedButton(onClick = onRetryLoad, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Повторить")
@@ -96,46 +117,67 @@ fun HomeScreen(
             )
         }
         else -> {
-            val summary = runCatching { SakutaViewModel.computeHomeSummary(state) }.getOrElse { err ->
-                Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            val summary = runCatching { SakutaViewModel.computeHomeSummary(state) }.getOrElse {
+                Column(modifier = Modifier.fillMaxSize().padding(SakutaSpacing.lg)) {
                     Text(
-                        text = err.message ?: "Ошибка расчёта итогов",
+                        text = "Ошибка расчёта итогов",
                         style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = palette.primaryText,
                     )
                 }
                 return
             } ?: return
-            val semantic = LocalSakutaColors.current
+
             val visibleAccounts = state.activeAccounts.filter { !it.hiddenOnHome }
+            val selectedHiddenAccount = state.homeAccountFilterId?.let { id ->
+                state.activeAccounts.firstOrNull { it.id == id && it.hiddenOnHome }
+            }
+            val heroAccounts = if (selectedHiddenAccount != null) {
+                visibleAccounts + selectedHiddenAccount
+            } else {
+                visibleAccounts
+            }
+            val hidden = state.hideBalances
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 112.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(
+                    start = SakutaSpacing.lg,
+                    end = SakutaSpacing.lg,
+                    top = SakutaSpacing.xs,
+                    bottom = SakutaSpacing.listBottomPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(SakutaSpacing.md),
             ) {
                 for (section in state.settings.homeSectionOrder) {
                     when (section) {
                         HomeSection.BALANCE -> item(key = "sec_balance") {
                             IosHeroBalanceCard(
                                 homeDate = state.homeDate,
-                                visibleAccounts = visibleAccounts,
+                                visibleAccounts = heroAccounts,
                                 selectedAccountId = state.homeAccountFilterId,
                                 summary = summary,
+                                hideBalances = hidden,
                                 onSelectAccountFilter = onSelectAccountFilter,
-                                onQuickExpense = { onQuickAction(OperationKind.EXPENSE) },
+                                onToggleHideBalances = onToggleHideBalances,
                                 onQuickTransfer = { onQuickAction(OperationKind.TRANSFER) },
-                                onOpenAccountsTab = onOpenAccountsTab,
+                                onQuickExpense = { onQuickAction(OperationKind.EXPENSE) },
+                                onQuickIncome = { onQuickAction(OperationKind.INCOME) },
                             )
                         }
-                        HomeSection.LAST_STATEMENT -> item(key = "sec_statement") {
-                            LastStatementCard(summary = summary, cardBorder = semantic.cardBorder)
+                        HomeSection.LAST_STATEMENT -> {
+                            // S3.1 §6: Automatically hide when no statements exist; keep order & infrastructure intact.
+                            if (summary.latestReconciliation != null) {
+                                item(key = "sec_statement") {
+                                    LastStatementCard(summary = summary, hideBalances = hidden)
+                                }
+                            }
                         }
                         HomeSection.MONTH_SUMMARY -> item(key = "sec_month") {
                             MonthSummaryCard(
-                                monthLabel = SakutaFormatters.formatMonth(state.homeDate),
+                                monthLabel = SakutaFormatters.formatMonth(state.homeSummaryMonth),
                                 summary = summary,
-                                cardBorder = semantic.cardBorder,
+                                hideBalances = hidden,
                                 onStepMonth = onStepMonth,
                                 onOpenSummaryHistory = onOpenSummaryHistory,
                             )
@@ -143,7 +185,7 @@ fun HomeScreen(
                         HomeSection.RECENT_OPERATIONS -> item(key = "sec_recent") {
                             RecentOperationsCard(
                                 rows = summary.recentOperations,
-                                cardBorder = semantic.cardBorder,
+                                hideBalances = hidden,
                                 onOpenAllHistory = onOpenAllHistory,
                                 onOpenOperation = onOpenOperation,
                             )
@@ -155,33 +197,47 @@ fun HomeScreen(
     }
 }
 
-/**
- * iOS-inspired pure white (or pure black in Light theme) Hero balance card
- * with pill account selector and 3 circular monochrome quick-action buttons.
- */
 @Composable
 private fun IosHeroBalanceCard(
     homeDate: LocalDate,
     visibleAccounts: List<Account>,
     selectedAccountId: String?,
     summary: HomeUiSummary,
+    hideBalances: Boolean,
     onSelectAccountFilter: (String?) -> Unit,
-    onQuickExpense: () -> Unit,
+    onToggleHideBalances: () -> Unit,
     onQuickTransfer: () -> Unit,
-    onOpenAccountsTab: () -> Unit,
+    onQuickExpense: () -> Unit,
+    onQuickIncome: () -> Unit,
 ) {
-    val semantic = LocalSakutaColors.current
+    val palette = LocalSakutaPalette.current
+    val animationsEnabled = rememberAnimationsEnabled()
+
+    // Exact string display without Long -> Float conversion (TD-03).
+    // When hiding balances, snap immediately so old unmasked digits never linger in a fade transition.
+    val exactBalanceText = if (hideBalances) {
+        SakutaFormatters.MASKED_AMOUNT
+    } else {
+        SakutaFormatters.formatBalanceNumberOnly(summary.totalBalanceMinor)
+    }
+    val balanceTalkBack = SakutaFormatters.balanceTalkBackDescription(
+        minor = summary.totalBalanceMinor,
+        date = homeDate,
+        hideBalances = hideBalances,
+    )
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-        color = semantic.heroBackground,
-        contentColor = semantic.heroContent,
+        shape = RoundedCornerShape(SakutaRadii.heroCard),
+        color = palette.balanceCard,
+        contentColor = palette.balanceCardText,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Compact account pill switcher
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item(key = "hero_all") {
                     HeroPillChip(
                         label = "Все счета",
@@ -191,52 +247,112 @@ private fun IosHeroBalanceCard(
                 }
                 items(visibleAccounts, key = { it.id }) { acc ->
                     HeroPillChip(
-                        label = acc.name,
+                        label = if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name,
                         selected = selectedAccountId == acc.id,
                         onClick = { onSelectAccountFilter(acc.id) },
                     )
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Balance + Eye privacy toggle
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "ПО ЗАПИСЯМ · ${SakutaFormatters.formatShortDate(homeDate)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = semantic.heroMuted,
-                    letterSpacing = 0.6.sp,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.balanceCardMuted,
+                    letterSpacing = 0.5.sp,
                 )
-                Text(
-                    text = MoneyParser.formatKgs(summary.totalBalanceMinor),
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = semantic.heroContent,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                            .semantics(mergeDescendants = true) { contentDescription = balanceTalkBack },
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        AnimatedContent(
+                            targetState = exactBalanceText,
+                            transitionSpec = {
+                                val masking = targetState == SakutaFormatters.MASKED_AMOUNT ||
+                                    initialState == SakutaFormatters.MASKED_AMOUNT
+                                if (animationsEnabled && !masking) {
+                                    fadeIn(tween(SakutaMotion.FAST_MS)) togetherWith
+                                        fadeOut(tween(SakutaMotion.FAST_MS))
+                                } else {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                            },
+                            modifier = Modifier.weight(1f, fill = false),
+                            label = "exactBalanceTextTransition",
+                        ) { balanceStr ->
+                            Text(
+                                text = balanceStr,
+                                style = MaterialTheme.typography.headlineLarge,
+                                color = palette.balanceCardText,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "сом",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = palette.balanceCardMuted,
+                            modifier = Modifier.padding(bottom = 3.dp),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(palette.balanceCardChipBg)
+                            .pressScaleClickable { onToggleHideBalances() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (hideBalances) SakutaIcons.EyeClosed else SakutaIcons.EyeOpen,
+                            contentDescription = if (hideBalances) "Показать суммы" else "Скрыть суммы",
+                            tint = palette.balanceCardText,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
                 if (summary.hiddenAccountsCount > 0) {
+                    val hiddenText = if (hideBalances) {
+                        "Скрытые счета (${summary.hiddenAccountsCount}) включены в итог"
+                    } else {
+                        "Скрытые счета (${summary.hiddenAccountsCount}) включены: ${MoneyParser.formatKgs(summary.hiddenBalanceMinor)}"
+                    }
                     Text(
-                        text = "Скрытые счета (${summary.hiddenAccountsCount}) включены: ${MoneyParser.formatKgs(summary.hiddenBalanceMinor)}",
+                        text = hiddenText,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = semantic.heroMuted,
+                        color = palette.balanceCardMuted,
                     )
                 }
                 if (summary.hasIncompleteHistory) {
                     Text(
                         text = "Неполная история на выбранную дату",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = semantic.heroContent,
+                        color = palette.balanceCardText,
                         fontWeight = FontWeight.Medium,
                     )
                 }
             }
 
-            HorizontalDivider(color = semantic.heroChipSurface)
+            HorizontalDivider(color = palette.balanceCardChipBg)
 
+            // 3 Quick Actions: Перевод, Расход, Доход (S4 will swap 3rd to Импорт).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                HeroCircleAction(symbol = "⇄", label = "Перевод", onClick = onQuickTransfer)
-                HeroCircleAction(symbol = "−", label = "Расход", onClick = onQuickExpense)
-                HeroCircleAction(symbol = "•••", label = "Счета", onClick = onOpenAccountsTab)
+                HeroCircleAction(icon = SakutaIcons.Transfer, label = "Перевод", onClick = onQuickTransfer)
+                HeroCircleAction(icon = SakutaIcons.ExpenseArrow, label = "Расход", onClick = onQuickExpense)
+                HeroCircleAction(icon = SakutaIcons.IncomeArrow, label = "Доход", onClick = onQuickIncome)
             }
         }
     }
@@ -248,61 +364,507 @@ private fun HeroPillChip(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val semantic = LocalSakutaColors.current
-    val bg = if (selected) semantic.heroContent else semantic.heroChipSurface
-    val fg = if (selected) semantic.heroBackground else semantic.heroContent
+    val palette = LocalSakutaPalette.current
+    val bg = if (selected) palette.balanceCardText else palette.balanceCardChipBg
+    val fg = if (selected) palette.balanceCard else palette.balanceCardText
     Box(
         modifier = Modifier
-            .heightIn(min = 40.dp)
-            .clip(RoundedCornerShape(20.dp))
+            .heightIn(min = 36.dp)
+            .clip(RoundedCornerShape(18.dp))
             .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .pressScaleClickable { onClick() }
+            .padding(horizontal = 13.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
 @Composable
 private fun HeroCircleAction(
-    symbol: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     onClick: () -> Unit,
 ) {
-    val semantic = LocalSakutaColors.current
+    val palette = LocalSakutaPalette.current
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .pressScaleClickable(scaleOnPress = 0.96f) { onClick() }
+            .padding(horizontal = 14.dp, vertical = 2.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
+                .size(46.dp)
                 .clip(CircleShape)
-                .background(semantic.heroContent),
+                .background(palette.balanceCardText),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = symbol,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Bold,
-                color = semantic.heroBackground,
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = palette.balanceCard,
+                modifier = Modifier.size(20.dp),
             )
         }
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = semantic.heroContent,
-            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.balanceCardText,
+        )
+    }
+}
+
+@Composable
+private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
+    val rec = summary.latestReconciliation ?: return
+    val palette = LocalSakutaPalette.current
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = SakutaRadii.card,
+        intensity = GlassIntensity.SUBTLE,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Последняя выписка · до ${SakutaFormatters.formatShortDate(rec.periodEnd)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.secondaryText,
+                )
+                Text(
+                    text = SakutaFormatters.reconciliationStatusLabel(rec.status),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = palette.primaryText,
+                )
+            }
+            Text(
+                text = if (hideBalances) SakutaFormatters.MASKED_AMOUNT else MoneyParser.formatKgs(rec.externalClosingMinor),
+                style = MaterialTheme.typography.titleSmall.tabular(),
+                color = palette.primaryText,
+                modifier = Modifier.semantics {
+                    contentDescription = if (hideBalances) "Сумма скрыта" else MoneyParser.formatKgs(rec.externalClosingMinor)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MonthSummaryCard(
+    monthLabel: String,
+    summary: HomeUiSummary,
+    hideBalances: Boolean,
+    onStepMonth: (Int) -> Unit,
+    onOpenSummaryHistory: (Set<OperationKind>, CategoryFilter) -> Unit,
+) {
+    val m = summary.monthSummary
+    val palette = LocalSakutaPalette.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = SakutaMotion.standardTween(),
+        label = "chevronRotation",
+    )
+    val masked = SakutaFormatters.MASKED_AMOUNT
+
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = SakutaRadii.card,
+        intensity = GlassIntensity.SUBTLE,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Compact header: "За месяц" + "< Декабрь 2026 >"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "За месяц",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.primaryText,
+                )
+                LiquidGlassSurface(
+                    cornerRadius = 18.dp,
+                    intensity = GlassIntensity.MINIMAL,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .pressScaleClickable { onStepMonth(-1) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(SakutaIcons.ChevronLeft, contentDescription = "Предыдущий месяц", tint = palette.primaryText, modifier = Modifier.size(16.dp))
+                        }
+                        Text(
+                            text = monthLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.primaryText,
+                            maxLines = 1,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .pressScaleClickable { onStepMonth(+1) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(SakutaIcons.ChevronRight, contentDescription = "Следующий месяц", tint = palette.primaryText, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+
+            // Compact 3-column horizontal KPI row: Доходы | Расходы | Разница
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MonthColumnStat(
+                    label = "Доходы",
+                    value = if (hideBalances) masked else SakutaFormatters.formatCompactSigned(m.incomeMinor),
+                    hideBalances = hideBalances,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenSummaryHistory(setOf(OperationKind.INCOME), CategoryFilter.All) },
+                )
+                MonthColumnStat(
+                    label = "Расходы",
+                    value = if (hideBalances) masked else SakutaFormatters.formatCompactUnsigned(m.netExpenseMinor),
+                    hideBalances = hideBalances,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onOpenSummaryHistory(
+                            setOf(OperationKind.EXPENSE, OperationKind.FEE, OperationKind.REFUND),
+                            CategoryFilter.All,
+                        )
+                    },
+                )
+                MonthColumnStat(
+                    label = "Разница",
+                    value = if (hideBalances) masked else SakutaFormatters.formatCompactSigned(m.balanceDeltaMinor),
+                    hideBalances = hideBalances,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenSummaryHistory(emptySet(), CategoryFilter.All) },
+                )
+            }
+
+            // Expandable "Подробнее" details
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .pressScaleClickable { expanded = !expanded }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (expanded) "Скрыть подробности" else "Подробнее",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.tertiaryText,
+                )
+                Icon(
+                    imageVector = SakutaIcons.ChevronDown,
+                    contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    tint = palette.tertiaryText,
+                    modifier = Modifier.size(16.dp).rotate(chevronRotation),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(SakutaMotion.standardTween()) + fadeIn(SakutaMotion.standardTween()),
+                exit = shrinkVertically(SakutaMotion.standardTween()) + fadeOut(SakutaMotion.standardTween()),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    HorizontalDivider(color = palette.divider)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SummaryDetailRow(
+                        label = "Покупки с комиссиями",
+                        value = if (hideBalances) masked else MoneyParser.formatKgs(m.grossExpenseMinor),
+                        hideBalances = hideBalances,
+                    ) { onOpenSummaryHistory(setOf(OperationKind.EXPENSE, OperationKind.FEE), CategoryFilter.All) }
+                    SummaryDetailRow(
+                        label = "Возвраты",
+                        value = if (hideBalances) masked else MoneyParser.formatKgs(m.refundMinor),
+                        hideBalances = hideBalances,
+                    ) { onOpenSummaryHistory(setOf(OperationKind.REFUND), CategoryFilter.All) }
+                    SummaryDetailRow(
+                        label = "Чистые расходы",
+                        value = if (hideBalances) masked else MoneyParser.formatKgs(m.netExpenseMinor),
+                        hideBalances = hideBalances,
+                    ) {
+                        onOpenSummaryHistory(
+                            setOf(OperationKind.EXPENSE, OperationKind.FEE, OperationKind.REFUND),
+                            CategoryFilter.All,
+                        )
+                    }
+                    SummaryDetailRow(
+                        label = "Изменение остатка",
+                        value = if (hideBalances) masked else SakutaFormatters.formatSignedKgs(m.balanceDeltaMinor),
+                        hideBalances = hideBalances,
+                    ) { onOpenSummaryHistory(emptySet(), CategoryFilter.All) }
+
+                    if (m.netExpenseMinor < 0L) {
+                        Text(
+                            text = if (hideBalances) {
+                                "Возвраты превысили покупки в этом месяце."
+                            } else {
+                                "Чистые расходы отрицательны: возвраты (${MoneyParser.formatKgs(m.refundMinor)}) превысили покупки (${MoneyParser.formatKgs(m.grossExpenseMinor)})."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.secondaryText,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonthColumnStat(
+    label: String,
+    value: String,
+    hideBalances: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    Column(
+        modifier = modifier
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (hideBalances) "$label, сумма скрыта" else "$label, $value"
+            }
+            .clip(RoundedCornerShape(12.dp))
+            .pressScaleClickable { onClick() }
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.tertiaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall.tabular(),
+            fontWeight = FontWeight.SemiBold,
+            color = palette.primaryText,
+        )
+    }
+}
+
+@Composable
+private fun SummaryDetailRow(
+    label: String,
+    value: String,
+    hideBalances: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 42.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (hideBalances) "$label, сумма скрыта" else "$label, $value"
+            }
+            .clip(RoundedCornerShape(10.dp))
+            .pressScaleClickable { onClick() }
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = palette.secondaryText,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall.tabular(),
+            color = palette.primaryText,
+        )
+    }
+}
+
+@Composable
+private fun RecentOperationsCard(
+    rows: List<OperationRowUi>,
+    hideBalances: Boolean,
+    onOpenAllHistory: () -> Unit,
+    onOpenOperation: (String) -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = SakutaRadii.card,
+        intensity = GlassIntensity.SUBTLE,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Операции",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.primaryText,
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .pressScaleClickable { onOpenAllHistory() }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Все", style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText)
+                    Icon(SakutaIcons.ArrowRight, contentDescription = "Все операции", tint = palette.secondaryText, modifier = Modifier.size(14.dp))
+                }
+            }
+
+            if (rows.isEmpty()) {
+                Text(
+                    text = "Операций пока нет",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.tertiaryText,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            } else {
+                val grouped = rows.groupBy { it.operation.occurredOn }
+                grouped.entries.forEachIndexed { groupIdx, (date, dayRows) ->
+                    if (groupIdx > 0) Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = SakutaFormatters.formatDateSectionHeader(date),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.tertiaryText,
+                        letterSpacing = 0.6.sp,
+                    )
+                    dayRows.forEachIndexed { idx, row ->
+                        if (idx > 0) HorizontalDivider(color = palette.divider)
+                        OperationListRow(
+                            row = row,
+                            hideBalances = hideBalances,
+                            onClick = { onOpenOperation(row.operation.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun OperationListRow(
+    row: OperationRowUi,
+    hideBalances: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    val talkBack = SakutaFormatters.operationTalkBackDescription(row, hideBalances)
+    val opIcon = when (row.operation.kind) {
+        OperationKind.INCOME -> SakutaIcons.IncomeArrow
+        OperationKind.EXPENSE, OperationKind.FEE -> SakutaIcons.ExpenseArrow
+        OperationKind.TRANSFER -> SakutaIcons.Transfer
+        OperationKind.REFUND -> SakutaIcons.Refund
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .semantics(mergeDescendants = true) { contentDescription = talkBack }
+            .clip(RoundedCornerShape(12.dp))
+            .pressScaleClickable { onClick() }
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.secondarySurface),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = opIcon,
+                contentDescription = null,
+                tint = palette.primaryText,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = row.categoryName ?: if (row.operation.kind == OperationKind.TRANSFER) "Перевод" else "Без категории",
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = palette.primaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val sub = buildString {
+                append(row.accountLabel)
+                if (row.operation.note.isNotBlank()) append(" · ").append(row.operation.note)
+                if (row.operation.cancelled) append(" · Отменена")
+            }
+            Text(
+                text = sub,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.tertiaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        val amountText = if (hideBalances) {
+            SakutaFormatters.MASKED_AMOUNT
+        } else if (row.isNeutralTransfer) {
+            MoneyParser.formatKgs(row.primaryAmountMinor)
+        } else {
+            SakutaFormatters.formatSignedKgs(row.primaryAmountMinor)
+        }
+        Text(
+            text = amountText,
+            style = MaterialTheme.typography.titleSmall.tabular(),
+            fontWeight = if (row.operation.kind == OperationKind.INCOME) FontWeight.SemiBold else FontWeight.Medium,
+            color = palette.primaryText,
         )
     }
 }
@@ -313,22 +875,23 @@ private fun OnboardingScreen(
     today: LocalDate,
     onCreateAccount: (name: String, kind: AccountKind, openingRaw: String, openingOn: LocalDate) -> Unit,
 ) {
+    val palette = LocalSakutaPalette.current
     var selectedKind by rememberSaveable { mutableStateOf(AccountKind.MBANK) }
     var name by rememberSaveable { mutableStateOf("MBANK") }
     var openingRaw by rememberSaveable { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(SakutaSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(SakutaSpacing.lg),
     ) {
         item {
-            Text("Начало работы", style = MaterialTheme.typography.headlineLarge)
+            Text("Начало работы", style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Создай первый счёт (MBANK или наличные) и укажи остаток на сегодня. Демоданных нет.",
                 style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = palette.secondaryText,
             )
         }
         item {
@@ -352,7 +915,7 @@ private fun OnboardingScreen(
                 onValueChange = { name = it },
                 label = { Text("Название счёта") },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(SakutaRadii.field),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -363,7 +926,7 @@ private fun OnboardingScreen(
                 label = { Text("Остаток на ${SakutaFormatters.formatShortDate(today)} (сом)") },
                 placeholder = { Text("0,00") },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(SakutaRadii.field),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 textStyle = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.fillMaxWidth(),
@@ -375,285 +938,8 @@ private fun OnboardingScreen(
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             ) {
-                Text("Создать счёт", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text("Создать счёт", style = MaterialTheme.typography.titleSmall)
             }
-        }
-    }
-}
-
-@Composable
-private fun LastStatementCard(summary: HomeUiSummary, cardBorder: androidx.compose.ui.graphics.Color) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, cardBorder),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = "Последняя выписка",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            val rec = summary.latestReconciliation
-            if (rec == null) {
-                Text(
-                    text = "Нет выписок",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                )
-            } else {
-                Text(
-                    text = "${SakutaFormatters.reconciliationStatusLabel(rec.status)} · до ${SakutaFormatters.formatShortDate(rec.periodEnd)}",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Остаток по выписке: ${MoneyParser.formatKgs(rec.externalClosingMinor)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MonthSummaryCard(
-    monthLabel: String,
-    summary: HomeUiSummary,
-    cardBorder: androidx.compose.ui.graphics.Color,
-    onStepMonth: (Int) -> Unit,
-    onOpenSummaryHistory: (Set<OperationKind>, CategoryFilter) -> Unit,
-) {
-    val m = summary.monthSummary
-    val semantic = LocalSakutaColors.current
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, cardBorder),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "За месяц",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, cardBorder),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(
-                            onClick = { onStepMonth(-1) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("‹") }
-                        Text(
-                            text = monthLabel,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        TextButton(
-                            onClick = { onStepMonth(+1) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("›") }
-                    }
-                }
-            }
-
-            SummaryRow("Доходы", SakutaFormatters.formatSignedKgs(m.incomeMinor), semantic.positiveText) {
-                onOpenSummaryHistory(setOf(OperationKind.INCOME), CategoryFilter.All)
-            }
-            SummaryRow("Покупки с комиссиями", MoneyParser.formatKgs(m.grossExpenseMinor), semantic.accentText) {
-                onOpenSummaryHistory(setOf(OperationKind.EXPENSE, OperationKind.FEE), CategoryFilter.All)
-            }
-            SummaryRow("Возвраты", MoneyParser.formatKgs(m.refundMinor), semantic.positiveText) {
-                onOpenSummaryHistory(setOf(OperationKind.REFUND), CategoryFilter.All)
-            }
-            SummaryRow("Чистые расходы", MoneyParser.formatKgs(m.netExpenseMinor), semantic.accentText) {
-                onOpenSummaryHistory(setOf(OperationKind.EXPENSE, OperationKind.FEE, OperationKind.REFUND), CategoryFilter.All)
-            }
-            SummaryRow("Изменение остатка", SakutaFormatters.formatSignedKgs(m.balanceDeltaMinor), semantic.positiveText) {
-                onOpenSummaryHistory(emptySet(), CategoryFilter.All)
-            }
-            if (m.netExpenseMinor < 0L) {
-                Text(
-                    text = "Чистые расходы отрицательны: возвраты (${MoneyParser.formatKgs(m.refundMinor)}) превысили покупки (${MoneyParser.formatKgs(m.grossExpenseMinor)}) в этом месяце.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SummaryRow(
-    label: String,
-    value: String,
-    valueColor: androidx.compose.ui.graphics.Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = valueColor,
-        )
-    }
-}
-
-@Composable
-private fun RecentOperationsCard(
-    rows: List<OperationRowUi>,
-    cardBorder: androidx.compose.ui.graphics.Color,
-    onOpenAllHistory: () -> Unit,
-    onOpenOperation: (String) -> Unit,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, cardBorder),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Операции",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                TextButton(
-                    onClick = onOpenAllHistory,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Все →", color = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-            if (rows.isEmpty()) {
-                Text(
-                    text = "Операций пока нет",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                rows.forEachIndexed { idx, row ->
-                    if (idx > 0) HorizontalDivider(color = cardBorder)
-                    OperationListRow(row = row, onClick = { onOpenOperation(row.operation.id) })
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun OperationListRow(
-    row: OperationRowUi,
-    onClick: () -> Unit,
-) {
-    val semantic = LocalSakutaColors.current
-    val talkBack = SakutaFormatters.operationTalkBackDescription(row)
-    val badgeSymbol = when (row.operation.kind) {
-        OperationKind.INCOME -> "+"
-        OperationKind.EXPENSE, OperationKind.FEE -> "−"
-        OperationKind.TRANSFER -> "⇄"
-        OperationKind.REFUND -> "↺"
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .semantics(mergeDescendants = true) { contentDescription = talkBack }
-            .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Surface(
-            modifier = Modifier.size(40.dp),
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, semantic.cardBorder),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(
-                    text = badgeSymbol,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-        }
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = row.categoryName ?: if (row.operation.kind == OperationKind.TRANSFER) "Перевод" else "Без категории",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                val amountText = if (row.isNeutralTransfer) {
-                    MoneyParser.formatKgs(row.primaryAmountMinor)
-                } else {
-                    SakutaFormatters.formatSignedKgs(row.primaryAmountMinor)
-                }
-                Text(
-                    text = amountText,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            Text(
-                text = "${row.accountLabel} · ${SakutaFormatters.formatShortDate(row.operation.occurredOn)}" +
-                    if (row.operation.note.isNotBlank()) " · ${row.operation.note}" else "" +
-                    if (row.operation.cancelled) " · Отменена" else "",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

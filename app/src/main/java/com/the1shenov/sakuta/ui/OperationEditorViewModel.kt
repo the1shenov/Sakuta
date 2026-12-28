@@ -12,9 +12,9 @@ import com.the1shenov.sakuta.data.LedgerRepository
 import com.the1shenov.sakuta.domain.AmountParseResult
 import com.the1shenov.sakuta.domain.GenerationMismatchException
 import com.the1shenov.sakuta.domain.LedgerConstants
-import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.domain.VersionConflictException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,8 +30,26 @@ sealed interface EditorConflict {
     data class GenerationMismatch(val message: String) : EditorConflict
 }
 
+/**
+ * Shown when the user explicitly opens a new operation (e.g. «Доход» or «Перевод» or with a
+ * different account) while an unfinished non-empty draft already exists in Room (TD-04/12).
+ * Prevents silent data loss and lets the user choose to resume or start fresh.
+ */
+data class PendingDraftConflict(
+    val existingDraft: DraftEntity,
+    val existingKind: OperationKind,
+    val requestedKind: OperationKind,
+    val requestedAccountId: String?,
+)
+
+enum class EditorLoadPhase {
+    IDLE,
+    LOADING,
+    READY,
+}
+
 data class OperationEditorState(
-    val isReady: Boolean = false,
+    val loadPhase: EditorLoadPhase = EditorLoadPhase.IDLE,
     val isEditMode: Boolean = false,
     val draftId: String? = null,
     val editingOperationId: String? = null,
@@ -45,21 +63,35 @@ data class OperationEditorState(
     val occurredOn: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
     val note: String = "",
     val feeRaw: String = "",
+    val hasUserEdits: Boolean = false,
+    val baselineAccountId: String? = null,
+    val baselineOccurredOn: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
+    val pendingDraftConflict: PendingDraftConflict? = null,
+    val liveAmountError: String? = null,
     val isSaving: Boolean = false,
+    val isClosing: Boolean = false,
+    val draftSaveFailedOnClose: Boolean = false,
     val error: String? = null,
     val conflict: EditorConflict? = null,
     val savedOperationId: String? = null,
     val wasReplayed: Boolean = false,
-)
+) {
+    val isReady: Boolean
+        get() = loadPhase == EditorLoadPhase.READY
+}
 
 /**
- * ViewModel for «+ Операция» and operation editing (AGENTS.md §5, T11, T12).
+ * ViewModel for «+ Операция» and operation editing (AGENTS.md §5, T11, T12, TD-04/12).
  *
  * - SavedStateHandle stores ONLY IDs (`draftId`, `editingOperationId`), never full ledger payloads.
  * - T11: Drafts live in Room `drafts` (outside ledger). Deterministic `commandId`/`operationId`
  *   derived from `draftId` guarantee double-taps and crash-after-commit retries never duplicate.
  * - T12: Edit mode captures `expectedVersion` and `expectedGeneration` once on open; stale forms
  *   never silently overwrite newer versions or a restored dataset generation.
+ * - TD-04/12: Explicit close discards untouched empty drafts, preserves drafts with any user input
+ *   (amount, note, date, category, fee, or changed account), and offers an explicit choice on
+ *   conflict instead of silently overwriting or ignoring requested kind. Activity recreation
+ *   keeps `KEY_DRAFT_ID`/`KEY_EDIT_OP_ID` and restores seamlessly without swapping accounts.
  */
 class OperationEditorViewModel(
     private val repository: LedgerRepository,
@@ -68,31 +100,60 @@ class OperationEditorViewModel(
     private val todayProvider: () -> LocalDate = { LocalDate.now(LedgerConstants.BISHKEK_ZONE) },
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(OperationEditorState(occurredOn = todayProvider()))
+    private val _state = MutableStateFlow(
+        todayProvider().let { today ->
+            OperationEditorState(occurredOn = today, baselineOccurredOn = today)
+        },
+    )
     val state: StateFlow<OperationEditorState> = _state.asStateFlow()
 
     private val saveMutex = Mutex()
     private val draftPersistMutex = Mutex()
+    private var loadToken: Long = 0L
+    private var activeLoadJob: Job? = null
+    private var lastExplicitlySavedDraftId: String? = null
+
+    private fun nextLoadToken(): Long {
+        activeLoadJob?.cancel()
+        activeLoadJob = null
+        loadToken += 1L
+        return loadToken
+    }
 
     /**
-     * Restores editor state after process death if overlay == EDITOR and state is not yet ready.
+     * Restores editor state after Activity recreation / process death while overlay == EDITOR.
+     * Never swaps saved accounts or discards user input, and never races an active openNew/openForEdit.
      */
     fun restoreIfNeeded(defaultAccountId: String?) {
-        if (_state.value.isReady) return
+        val cur = _state.value
+        if (cur.loadPhase != EditorLoadPhase.IDLE || cur.pendingDraftConflict != null || cur.isClosing) return
         val editOpId = savedStateHandle.get<String>(KEY_EDIT_OP_ID)
         if (editOpId != null) {
             openForEdit(editOpId)
         } else {
-            openNew(defaultAccountId)
+            openNew(defaultAccountId = defaultAccountId, isRestore = true)
         }
     }
 
-    fun openNew(defaultAccountId: String?, initialKind: OperationKind = OperationKind.EXPENSE) {
-        // Synchronously reset state so a previous savedOperationId never triggers immediate close.
-        _state.value = OperationEditorState(isReady = false, kind = initialKind, occurredOn = todayProvider())
-        viewModelScope.launch {
+    fun openNew(
+        defaultAccountId: String?,
+        initialKind: OperationKind = OperationKind.EXPENSE,
+        isRestore: Boolean = false,
+    ) {
+        val today = todayProvider()
+        val token = nextLoadToken()
+        // Synchronously transition to LOADING so restoreIfNeeded cannot race this open call.
+        _state.value = OperationEditorState(
+            loadPhase = EditorLoadPhase.LOADING,
+            kind = initialKind,
+            occurredOn = today,
+            baselineAccountId = defaultAccountId,
+            baselineOccurredOn = today,
+        )
+        activeLoadJob = viewModelScope.launch {
             runCatching {
                 val meta = repository.getDatasetMeta()
+                if (token != loadToken) return@launch
                 val savedDraftId = savedStateHandle.get<String>(KEY_DRAFT_ID)
 
                 // T11: Check if a previously submitted draft already committed before a crash.
@@ -101,63 +162,319 @@ class OperationEditorViewModel(
                         generation = meta.generation,
                         commandId = DraftStore.commandIdFor(savedDraftId),
                     )
+                    if (token != loadToken) return@launch
                     if (existingOutcome != null) {
                         savedStateHandle.remove<String>(KEY_DRAFT_ID)
+                        draftStore.discardDraft(savedDraftId)
+                        if (token != loadToken) return@launch
                         _state.value = OperationEditorState(
-                            isReady = true,
+                            loadPhase = EditorLoadPhase.READY,
                             capturedGeneration = meta.generation,
                             savedOperationId = existingOutcome.resultId,
                             wasReplayed = true,
                         )
                         return@launch
                     }
+
+                    // Restore exact draft from SavedStateHandle (process death / config change).
+                    val savedDraft = draftStore.loadDraft(savedDraftId)
+                    if (token != loadToken) return@launch
+                    if (savedDraft != null) {
+                        applyLoadedDraft(
+                            draft = savedDraft,
+                            generation = meta.generation,
+                            fallbackAccountId = null, // Never override persisted draft account on restore
+                            baselineAccountId = defaultAccountId,
+                            today = today,
+                        )
+                        return@launch
+                    }
+                    // Stale ID no longer in DB; clear before proceeding.
+                    savedStateHandle.remove<String>(KEY_DRAFT_ID)
                 }
 
-                // Restore draft from SavedStateHandle ID or latest persisted draft in Room.
-                val existingDraft = savedDraftId?.let { draftStore.loadDraft(it) }
-                    ?: draftStore.findLatestDraft()
+                // Fresh open (not a SavedStateHandle restore): inspect latest draft in Room.
+                val latestDraft = draftStore.findLatestDraft()
+                if (token != loadToken) return@launch
+                if (latestDraft != null) {
+                    val alreadyCommitted = repository.findCommandOutcome(
+                        generation = meta.generation,
+                        commandId = DraftStore.commandIdFor(latestDraft.id),
+                    )
+                    if (token != loadToken) return@launch
+                    val isMeaningful = latestDraft.id == lastExplicitlySavedDraftId ||
+                        hasMeaningfulDraftInput(latestDraft, defaultAccountId, today)
+                    if (alreadyCommitted != null) {
+                        draftStore.discardDraft(latestDraft.id)
+                    } else if (!isMeaningful) {
+                        // Untouched empty draft left behind -> discard cleanly and honor requested kind.
+                        draftStore.discardDraft(latestDraft.id)
+                    } else {
+                        val latestKind = runCatching { OperationKind.valueOf(latestDraft.kind) }
+                            .getOrDefault(OperationKind.EXPENSE)
+                        val hasIntentConflict = !isRestore && (
+                            latestKind != initialKind ||
+                                (defaultAccountId != null && latestDraft.accountId != null && latestDraft.accountId != defaultAccountId)
+                            )
+                        if (hasIntentConflict) {
+                            _state.value = OperationEditorState(
+                                loadPhase = EditorLoadPhase.READY,
+                                isEditMode = false,
+                                capturedGeneration = meta.generation,
+                                kind = initialKind,
+                                accountId = defaultAccountId,
+                                occurredOn = today,
+                                baselineAccountId = defaultAccountId,
+                                baselineOccurredOn = today,
+                                pendingDraftConflict = PendingDraftConflict(
+                                    existingDraft = latestDraft,
+                                    existingKind = latestKind,
+                                    requestedKind = initialKind,
+                                    requestedAccountId = defaultAccountId,
+                                ),
+                            )
+                            return@launch
+                        } else {
+                            // Same intent or crash restore: resume without silently losing data.
+                            savedStateHandle[KEY_DRAFT_ID] = latestDraft.id
+                            savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
+                            applyLoadedDraft(
+                                draft = latestDraft,
+                                generation = meta.generation,
+                                fallbackAccountId = null,
+                                baselineAccountId = defaultAccountId,
+                                today = today,
+                                forceHasUserEdits = latestDraft.id == lastExplicitlySavedDraftId,
+                            )
+                            return@launch
+                        }
+                    }
+                }
 
-                val draft = existingDraft ?: draftStore.createDraft(
-                    expectedGeneration = meta.generation,
+                if (token != loadToken) return@launch
+                createAndActivateNewDraft(
+                    generation = meta.generation,
                     defaultAccountId = defaultAccountId,
-                    occurredOn = todayProvider(),
-                    kind = initialKind,
-                )
-                savedStateHandle[KEY_DRAFT_ID] = draft.id
-                savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
-
-                _state.value = OperationEditorState(
-                    isReady = true,
-                    isEditMode = false,
-                    draftId = draft.id,
-                    capturedGeneration = meta.generation,
-                    kind = runCatching { OperationKind.valueOf(draft.kind) }.getOrDefault(OperationKind.EXPENSE),
-                    amountRaw = draft.amountRaw,
-                    accountId = draft.accountId ?: defaultAccountId,
-                    targetAccountId = draft.targetAccountId,
-                    categoryId = draft.categoryId,
-                    occurredOn = runCatching { LocalDate.parse(draft.occurredOn) }.getOrDefault(todayProvider()),
-                    note = draft.note,
-                    feeRaw = draft.feeRaw,
+                    initialKind = initialKind,
+                    today = today,
+                    token = token,
                 )
             }.onFailure { e ->
+                if (token != loadToken) return@onFailure
                 _state.value = OperationEditorState(
-                    isReady = true,
-                    occurredOn = todayProvider(),
+                    loadPhase = EditorLoadPhase.READY,
+                    occurredOn = today,
+                    baselineOccurredOn = today,
                     error = e.message ?: "Ошибка открытия черновика",
                 )
             }
         }
     }
 
-    fun openForEdit(operationId: String) {
-        _state.value = OperationEditorState(isReady = false, isEditMode = true, editingOperationId = operationId)
+    /** User chose «Продолжить сохранённое» in the draft conflict dialog. */
+    fun resumeConflictingDraft() {
+        val conflict = _state.value.pendingDraftConflict ?: return
+        val today = todayProvider()
+        val generation = _state.value.capturedGeneration
+        savedStateHandle[KEY_DRAFT_ID] = conflict.existingDraft.id
+        savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
+        applyLoadedDraft(
+            draft = conflict.existingDraft,
+            generation = generation,
+            fallbackAccountId = null,
+            baselineAccountId = conflict.requestedAccountId,
+            today = today,
+            forceHasUserEdits = true,
+        )
+    }
+
+    /** User chose «Начать новое» in the draft conflict dialog. */
+    fun discardConflictingDraftAndStartNew() {
+        val conflict = _state.value.pendingDraftConflict ?: return
+        val today = todayProvider()
+        val generation = _state.value.capturedGeneration
+        val token = nextLoadToken()
+        lastExplicitlySavedDraftId = null
+        _state.update { it.copy(loadPhase = EditorLoadPhase.LOADING, pendingDraftConflict = null) }
+        activeLoadJob = viewModelScope.launch {
+            runCatching {
+                draftPersistMutex.withLock {
+                    draftStore.discardDraft(conflict.existingDraft.id)
+                }
+                if (token != loadToken) return@launch
+                createAndActivateNewDraft(
+                    generation = generation,
+                    defaultAccountId = conflict.requestedAccountId,
+                    initialKind = conflict.requestedKind,
+                    today = today,
+                    token = token,
+                )
+            }.onFailure { e ->
+                if (token != loadToken) return@onFailure
+                _state.update {
+                    it.copy(
+                        loadPhase = EditorLoadPhase.READY,
+                        error = e.message ?: "Не удалось создать новый черновик",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Explicit user close (Close icon or Back press) — distinct from Activity recreation!
+     * - Untouched empty new draft is discarded cleanly (TD-04/12).
+     * - Draft with any user input waits for confirmed Room persistence before closing; on storage
+     *   failure, keeps the editor open with an error and allows retry or a second-tap force close.
+     */
+    fun onExplicitClose(onClosed: () -> Unit = {}) {
+        val current = _state.value
+        if (current.isClosing) return
+        if (current.isEditMode) {
+            nextLoadToken()
+            savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
+            _state.value = OperationEditorState(occurredOn = todayProvider(), baselineOccurredOn = todayProvider())
+            onClosed()
+            return
+        }
+        if (current.pendingDraftConflict != null) {
+            // Keep existing draft untouched in Room; just dismiss dialog state.
+            nextLoadToken()
+            _state.value = OperationEditorState(occurredOn = todayProvider(), baselineOccurredOn = todayProvider())
+            onClosed()
+            return
+        }
+        val draftId = current.draftId
+        if (draftId == null || current.savedOperationId != null || current.draftSaveFailedOnClose) {
+            nextLoadToken()
+            savedStateHandle.remove<String>(KEY_DRAFT_ID)
+            _state.value = OperationEditorState(occurredOn = todayProvider(), baselineOccurredOn = todayProvider())
+            onClosed()
+            return
+        }
+        val draftSnapshot = current.toDraftEntity()
+        val hasInput = current.hasUserEdits ||
+            (draftSnapshot != null && hasMeaningfulDraftInput(draftSnapshot, current.baselineAccountId, current.baselineOccurredOn))
+        if (!hasInput || draftSnapshot == null) {
+            nextLoadToken()
+            savedStateHandle.remove<String>(KEY_DRAFT_ID)
+            _state.value = OperationEditorState(occurredOn = todayProvider(), baselineOccurredOn = todayProvider())
+            viewModelScope.launch {
+                draftPersistMutex.withLock {
+                    runCatching { draftStore.discardDraft(draftId) }
+                }
+            }
+            onClosed()
+            return
+        }
+
+        val gen = current.capturedGeneration
+        _state.update { it.copy(isClosing = true, error = null) }
         viewModelScope.launch {
+            val saved = draftPersistMutex.withLock {
+                runCatching { draftStore.saveDraft(draftSnapshot, expectedGeneration = gen) }
+                    .getOrDefault(false)
+            }
+            if (saved) {
+                lastExplicitlySavedDraftId = draftId
+                nextLoadToken()
+                savedStateHandle.remove<String>(KEY_DRAFT_ID)
+                _state.value = OperationEditorState(occurredOn = todayProvider(), baselineOccurredOn = todayProvider())
+                onClosed()
+            } else {
+                _state.update {
+                    it.copy(
+                        isClosing = false,
+                        draftSaveFailedOnClose = true,
+                        error = "Не удалось сохранить черновик. Повторите попытку или нажмите «Назад» ещё раз для закрытия.",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun createAndActivateNewDraft(
+        generation: Long,
+        defaultAccountId: String?,
+        initialKind: OperationKind,
+        today: LocalDate,
+        token: Long,
+    ) {
+        val draft = draftStore.createDraft(
+            expectedGeneration = generation,
+            defaultAccountId = defaultAccountId,
+            occurredOn = today,
+            kind = initialKind,
+        )
+        if (token != loadToken) return
+        savedStateHandle[KEY_DRAFT_ID] = draft.id
+        savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
+        _state.value = OperationEditorState(
+            loadPhase = EditorLoadPhase.READY,
+            isEditMode = false,
+            draftId = draft.id,
+            capturedGeneration = generation,
+            kind = initialKind,
+            amountRaw = "",
+            accountId = defaultAccountId,
+            targetAccountId = null,
+            categoryId = null,
+            occurredOn = today,
+            note = "",
+            feeRaw = "",
+            hasUserEdits = false,
+            baselineAccountId = defaultAccountId,
+            baselineOccurredOn = today,
+            pendingDraftConflict = null,
+        )
+    }
+
+    private fun applyLoadedDraft(
+        draft: DraftEntity,
+        generation: Long,
+        fallbackAccountId: String?,
+        baselineAccountId: String?,
+        today: LocalDate,
+        forceHasUserEdits: Boolean = false,
+    ) {
+        val parsedKind = runCatching { OperationKind.valueOf(draft.kind) }.getOrDefault(OperationKind.EXPENSE)
+        val parsedDate = runCatching { LocalDate.parse(draft.occurredOn) }.getOrDefault(today)
+        val meaningful = forceHasUserEdits || hasMeaningfulDraftInput(draft, baselineAccountId, today)
+        _state.value = OperationEditorState(
+            loadPhase = EditorLoadPhase.READY,
+            isEditMode = false,
+            draftId = draft.id,
+            capturedGeneration = generation,
+            kind = parsedKind,
+            amountRaw = draft.amountRaw,
+            accountId = draft.accountId ?: fallbackAccountId,
+            targetAccountId = draft.targetAccountId,
+            categoryId = draft.categoryId,
+            occurredOn = parsedDate,
+            note = draft.note,
+            feeRaw = draft.feeRaw,
+            hasUserEdits = meaningful,
+            baselineAccountId = baselineAccountId ?: draft.accountId,
+            baselineOccurredOn = today,
+            pendingDraftConflict = null,
+            liveAmountError = AmountInputEditor.validateLiveHint(draft.amountRaw),
+        )
+    }
+
+    fun openForEdit(operationId: String) {
+        val token = nextLoadToken()
+        _state.value = OperationEditorState(
+            loadPhase = EditorLoadPhase.LOADING,
+            isEditMode = true,
+            editingOperationId = operationId,
+        )
+        activeLoadJob = viewModelScope.launch {
             runCatching {
                 val snap = repository.readLedgerSnapshot()
+                if (token != loadToken) return@launch
                 val op = snap.operations.firstOrNull { it.id == operationId }
                 if (op == null) {
-                    _state.update { it.copy(isReady = true, error = "Операция не найдена") }
+                    _state.update { it.copy(loadPhase = EditorLoadPhase.READY, error = "Операция не найдена") }
                     return@launch
                 }
                 val postings = snap.postings.filter { it.operationId == operationId }
@@ -170,7 +487,7 @@ class OperationEditorViewModel(
                 savedStateHandle.remove<String>(KEY_DRAFT_ID)
 
                 _state.value = OperationEditorState(
-                    isReady = true,
+                    loadPhase = EditorLoadPhase.READY,
                     isEditMode = true,
                     editingOperationId = op.id,
                     capturedGeneration = snap.dataset.generation,
@@ -182,9 +499,16 @@ class OperationEditorViewModel(
                     categoryId = op.categoryId,
                     occurredOn = op.occurredOn,
                     note = op.note,
+                    liveAmountError = AmountInputEditor.validateLiveHint(amountRaw),
                 )
             }.onFailure { e ->
-                _state.update { it.copy(isReady = true, error = e.message ?: "Ошибка загрузки операции") }
+                if (token != loadToken) return@onFailure
+                _state.update {
+                    it.copy(
+                        loadPhase = EditorLoadPhase.READY,
+                        error = e.message ?: "Ошибка загрузки операции",
+                    )
+                }
             }
         }
     }
@@ -196,25 +520,76 @@ class OperationEditorViewModel(
 
     fun onKindChange(kind: OperationKind) {
         if (_state.value.isEditMode) return
-        updateField {
-            it.copy(
+        updateField { current ->
+            val sanitizedTarget = if (kind == OperationKind.TRANSFER && current.targetAccountId == current.accountId) {
+                null
+            } else {
+                current.targetAccountId
+            }
+            val kindChanged = current.kind != kind
+            current.copy(
                 kind = kind,
-                categoryId = if (kind == OperationKind.TRANSFER) null else it.categoryId,
+                targetAccountId = sanitizedTarget,
+                categoryId = if (kind == OperationKind.TRANSFER || kindChanged) null else current.categoryId,
+                hasUserEdits = current.hasUserEdits || kindChanged,
+                draftSaveFailedOnClose = false,
                 error = null,
             )
         }
     }
 
-    fun onAmountChange(value: String) = updateField { it.copy(amountRaw = value, error = null) }
-    fun onAccountChange(accountId: String) = updateField { it.copy(accountId = accountId, error = null) }
-    fun onTargetAccountChange(accountId: String) = updateField { it.copy(targetAccountId = accountId, error = null) }
-    fun onCategoryChange(categoryId: String?) = updateField { it.copy(categoryId = categoryId, error = null) }
-    fun onDateChange(date: LocalDate) = updateField { it.copy(occurredOn = date, error = null) }
-    fun onNoteChange(note: String) = updateField { it.copy(note = note, error = null) }
-    fun onFeeChange(feeRaw: String) = updateField { it.copy(feeRaw = feeRaw, error = null) }
+    fun onAmountChange(value: String) = updateField {
+        it.copy(
+            amountRaw = value,
+            liveAmountError = AmountInputEditor.validateLiveHint(value),
+            hasUserEdits = true,
+            error = null,
+        )
+    }
+
+    fun onAccountChange(accountId: String) = updateField { current ->
+        val sanitizedTarget = if (current.kind == OperationKind.TRANSFER && current.targetAccountId == accountId) {
+            null
+        } else {
+            current.targetAccountId
+        }
+        current.copy(
+            accountId = accountId,
+            targetAccountId = sanitizedTarget,
+            hasUserEdits = true,
+            error = null,
+        )
+    }
+
+    fun onTargetAccountChange(accountId: String) {
+        if (accountId == _state.value.accountId) {
+            _state.update { it.copy(error = "Нельзя перевести на тот же счёт") }
+            return
+        }
+        updateField { it.copy(targetAccountId = accountId, hasUserEdits = true, error = null) }
+    }
+
+    fun onCategoryChange(categoryId: String?) = updateField {
+        it.copy(categoryId = categoryId, hasUserEdits = true, error = null)
+    }
+
+    fun onDateChange(date: LocalDate) = updateField {
+        it.copy(occurredOn = date, hasUserEdits = true, error = null)
+    }
+
+    fun onNoteChange(note: String) = updateField {
+        it.copy(note = note, hasUserEdits = true, error = null)
+    }
+
+    fun onFeeChange(feeRaw: String) = updateField {
+        it.copy(feeRaw = feeRaw, hasUserEdits = true, error = null)
+    }
 
     private fun updateField(transform: (OperationEditorState) -> OperationEditorState) {
-        _state.update(transform)
+        if (_state.value.isClosing) return
+        _state.update { current ->
+            transform(current).copy(draftSaveFailedOnClose = false)
+        }
         val current = _state.value
         if (!current.isEditMode && current.draftId != null && !current.isSaving) {
             val draftSnapshot = current.toDraftEntity() ?: return
@@ -231,7 +606,9 @@ class OperationEditorViewModel(
         viewModelScope.launch {
             saveMutex.withLock {
                 val current = _state.value
-                if (current.isSaving || current.savedOperationId != null) return@withLock
+                if (current.isSaving || current.savedOperationId != null || current.pendingDraftConflict != null) {
+                    return@withLock
+                }
                 if (current.conflict is EditorConflict.GenerationMismatch) return@withLock
 
                 _state.update { it.copy(isSaving = true, error = null, conflict = null) }
@@ -251,13 +628,66 @@ class OperationEditorViewModel(
             _state.update { it.copy(isSaving = false, error = "Черновик не инициализирован") }
             return
         }
+
+        // Unified MoneyParser validation before hitting DB (never rounds or alters ambiguous input).
+        when (val parsedAmount = AmountInputEditor.validateForSubmit(current.amountRaw, allowZero = false)) {
+            is AmountParseResult.Invalid -> {
+                _state.update {
+                    it.copy(
+                        isSaving = false,
+                        error = AmountInputEditor.errorMessage(parsedAmount.reason, current.amountRaw),
+                    )
+                }
+                return
+            }
+            is AmountParseResult.Valid -> Unit
+        }
+
+        if (current.accountId == null) {
+            _state.update { it.copy(isSaving = false, error = "Выберите активный счёт") }
+            return
+        }
+        var normalizedFeeRaw = current.feeRaw
+        if (current.kind == OperationKind.TRANSFER) {
+            if (current.targetAccountId == null) {
+                _state.update { it.copy(isSaving = false, error = "Выберите счёт зачисления") }
+                return
+            }
+            if (current.targetAccountId == current.accountId) {
+                _state.update { it.copy(isSaving = false, error = "Нельзя перевести на тот же счёт") }
+                return
+            }
+            if (current.feeRaw.isNotBlank()) {
+                when (val parsedFee = AmountInputEditor.validateForSubmit(current.feeRaw, allowZero = true)) {
+                    is AmountParseResult.Invalid -> {
+                        _state.update {
+                            it.copy(
+                                isSaving = false,
+                                error = "Комиссия: ${AmountInputEditor.errorMessage(parsedFee.reason, current.feeRaw)}",
+                            )
+                        }
+                        return
+                    }
+                    is AmountParseResult.Valid -> {
+                        // Normalize zero fee to no fee so LedgerRepository.commitDraft accepts it cleanly.
+                        if (parsedFee.minorUnits == 0L) {
+                            normalizedFeeRaw = ""
+                        }
+                    }
+                }
+            }
+        }
+
+        val draftToCommit = if (normalizedFeeRaw != draft.feeRaw) draft.copy(feeRaw = normalizedFeeRaw) else draft
+
         // Flush latest field values into Room before commit (storage errors don't crash UI).
         draftPersistMutex.withLock {
-            runCatching { draftStore.saveDraft(draft, expectedGeneration = current.capturedGeneration) }
+            runCatching { draftStore.saveDraft(draftToCommit, expectedGeneration = current.capturedGeneration) }
         }
         runCatching {
-            repository.commitDraft(draft, expectedGeneration = current.capturedGeneration)
+            repository.commitDraft(draftToCommit, expectedGeneration = current.capturedGeneration)
         }.onSuccess { outcome ->
+            lastExplicitlySavedDraftId = null
             savedStateHandle.remove<String>(KEY_DRAFT_ID)
             _state.update {
                 it.copy(
@@ -285,10 +715,15 @@ class OperationEditorViewModel(
 
     private suspend fun submitEditLocked(current: OperationEditorState) {
         val opId = current.editingOperationId ?: return
-        val amountMinor = when (val parsed = MoneyParser.parseTyiyn(current.amountRaw)) {
+        val amountMinor = when (val parsed = AmountInputEditor.validateForSubmit(current.amountRaw, allowZero = false)) {
             is AmountParseResult.Valid -> parsed.minorUnits
             is AmountParseResult.Invalid -> {
-                _state.update { it.copy(isSaving = false, error = "Некорректная сумма") }
+                _state.update {
+                    it.copy(
+                        isSaving = false,
+                        error = AmountInputEditor.errorMessage(parsed.reason, current.amountRaw),
+                    )
+                }
                 return
             }
         }
@@ -424,6 +859,23 @@ class OperationEditorViewModel(
     companion object {
         const val KEY_DRAFT_ID = "sakuta_draft_id"
         const val KEY_EDIT_OP_ID = "sakuta_edit_op_id"
+
+        internal fun hasMeaningfulDraftInput(
+            draft: DraftEntity,
+            baselineAccountId: String?,
+            today: LocalDate,
+        ): Boolean {
+            if (draft.amountRaw.isNotBlank()) return true
+            if (draft.note.isNotBlank()) return true
+            if (draft.feeRaw.isNotBlank()) return true
+            if (draft.categoryId != null) return true
+            if (draft.targetAccountId != null) return true
+            if (draft.occurredOn != today.toString()) return true
+            if (baselineAccountId != null && draft.accountId != null && draft.accountId != baselineAccountId) {
+                return true
+            }
+            return false
+        }
 
         fun factory(
             repository: LedgerRepository,

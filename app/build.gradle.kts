@@ -1,9 +1,19 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.room)
 }
+
+val versionProps = Properties().apply {
+    rootProject.file("version.properties").inputStream().use { load(it) }
+}
+val appVersionName: String = versionProps.getProperty("VERSION_NAME")?.trim()
+    ?: error("VERSION_NAME missing in version.properties")
+val appVersionCode: Int = versionProps.getProperty("VERSION_CODE")?.trim()?.toInt()
+    ?: error("VERSION_CODE missing in version.properties")
 
 android {
     namespace = "com.the1shenov.sakuta"
@@ -14,8 +24,8 @@ android {
         applicationId = "com.the1shenov.sakuta"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.0.1-s0"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -14,20 +14,41 @@ import java.util.Locale
 object SakutaFormatters {
     private val ruLocale = Locale("ru", "RU")
     private val fullDateFormatter = DateTimeFormatter.ofPattern("d MMMM yyyy", ruLocale)
+    private val dayMonthUpperFormatter = DateTimeFormatter.ofPattern("d MMMM", ruLocale)
     private val shortDateFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy", ruLocale)
     private val monthFormatter = DateTimeFormatter.ofPattern("LLLL yyyy", ruLocale)
 
+    const val MASKED_AMOUNT = "••••••"
+
     fun formatFullDate(date: LocalDate): String = date.format(fullDateFormatter)
+
+    fun formatDateSectionHeader(date: LocalDate): String =
+        date.format(dayMonthUpperFormatter).uppercase(ruLocale)
 
     fun formatShortDate(date: LocalDate): String = date.format(shortDateFormatter)
 
-    fun formatMonth(date: LocalDate): String =
-        YearMonth.from(date).format(monthFormatter).replaceFirstChar { it.uppercase(ruLocale) }
+    fun formatMonth(date: LocalDate): String = formatMonth(YearMonth.from(date))
+
+    fun formatMonth(yearMonth: YearMonth): String =
+        yearMonth.format(monthFormatter).replaceFirstChar { it.uppercase(ruLocale) }
 
     fun formatSignedKgs(signedMinor: Long): String = when {
         signedMinor > 0L -> "+${MoneyParser.formatKgs(signedMinor)}"
         else -> MoneyParser.formatKgs(signedMinor)
     }
+
+    /**
+     * Splits formatted KGS into numeric part and currency ("сом") so balance and currency
+     * can use distinct typographic weights (31sp SemiBold + 19sp Medium).
+     */
+    fun formatBalanceNumberOnly(minor: Long): String =
+        MoneyParser.formatKgs(minor).removeSuffix(" сом").trim()
+
+    fun formatCompactSigned(signedMinor: Long): String =
+        formatSignedKgs(signedMinor).removeSuffix(" сом").trim()
+
+    fun formatCompactUnsigned(minor: Long): String =
+        MoneyParser.formatKgs(minor).removeSuffix(" сом").trim()
 
     fun operationKindLabel(kind: OperationKind): String = when (kind) {
         OperationKind.EXPENSE -> "Расход"
@@ -63,18 +84,34 @@ object SakutaFormatters {
     }
 
     fun homeSectionLabel(section: HomeSection): String = when (section) {
-        HomeSection.BALANCE -> "По записям (остаток)"
+        HomeSection.BALANCE -> "Баланс (По записям)"
         HomeSection.LAST_STATEMENT -> "Последняя выписка"
         HomeSection.MONTH_SUMMARY -> "Сводка месяца"
         HomeSection.RECENT_OPERATIONS -> "Недавние операции"
     }
 
     /**
+     * TalkBack description for the Hero balance card; never leaks numeric digits when masked.
+     */
+    fun balanceTalkBackDescription(minor: Long, date: LocalDate, hideBalances: Boolean): String {
+        val dateStr = formatShortDate(date)
+        return if (hideBalances) {
+            "По записям на $dateStr, сумма скрыта"
+        } else {
+            "По записям на $dateStr, ${MoneyParser.formatKgs(minor)}"
+        }
+    }
+
+    /**
      * TalkBack description combining type, amount, account, and date in one logical phrase (AGENTS.md §5).
      */
-    fun operationTalkBackDescription(row: OperationRowUi): String {
+    fun operationTalkBackDescription(row: OperationRowUi, hideBalances: Boolean = false): String {
         val kind = operationKindLabel(row.operation.kind)
-        val amount = formatSignedKgs(row.primaryAmountMinor)
+        val amount = when {
+            hideBalances -> "сумма скрыта"
+            row.isNeutralTransfer -> MoneyParser.formatKgs(kotlin.math.abs(row.primaryAmountMinor))
+            else -> formatSignedKgs(row.primaryAmountMinor)
+        }
         val cat = row.categoryName ?: "Без категории"
         val date = formatShortDate(row.operation.occurredOn)
         val notePart = if (row.operation.note.isNotBlank()) ", ${row.operation.note}" else ""

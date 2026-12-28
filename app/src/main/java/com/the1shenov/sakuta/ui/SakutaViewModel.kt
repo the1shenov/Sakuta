@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.the1shenov.sakuta.data.AppSettings
 import com.the1shenov.sakuta.data.HomeSection
+import com.the1shenov.sakuta.data.InMemoryUiPreferences
 import com.the1shenov.sakuta.data.LedgerRepository
 import com.the1shenov.sakuta.data.LedgerSnapshot
 import com.the1shenov.sakuta.data.ThemeMode
+import com.the1shenov.sakuta.data.UiPreferences
 import com.the1shenov.sakuta.domain.Account
 import com.the1shenov.sakuta.domain.AccountKind
 import com.the1shenov.sakuta.domain.AmountParseResult
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.math.BigInteger
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
@@ -38,7 +41,35 @@ enum class SakutaTab {
     HOME,
     HISTORY,
     ACCOUNTS,
+    ANALYTICS,
 }
+
+enum class AnalyticsPeriod(val label: String) {
+    WEEK("Неделя"),
+    MONTH("Месяц"),
+    QUARTER("Квартал"),
+    YEAR("Год"),
+}
+
+data class CategoryBreakdownUi(
+    val categoryId: String?,
+    val name: String,
+    val netExpenseMinor: Long,
+    val sharePercent: Int,
+)
+
+data class AnalyticsSummaryUi(
+    val periodLabel: String,
+    val fromDate: LocalDate,
+    val toDate: LocalDate,
+    val filteredAccountId: String?,
+    val filteredAccountName: String?,
+    val summary: PeriodSummary,
+    val operationCount: Int,
+    val averageExpenseMinor: Long,
+    val maxExpenseMinor: Long,
+    val categories: List<CategoryBreakdownUi>,
+)
 
 sealed interface CategoryFilter {
     data object All : CategoryFilter
@@ -91,9 +122,16 @@ data class SakutaUiState(
     val actionMessage: String? = null,
     val snapshot: LedgerSnapshot? = null,
     val selectedTab: SakutaTab = SakutaTab.HOME,
+    /** Balance "as of" date (never mutated by month-summary arrows — TD-06). */
     val homeDate: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
+    /** Independent month for the «За месяц» summary card on Home (TD-06). */
+    val homeSummaryMonth: YearMonth = YearMonth.from(homeDate),
     val homeAccountFilterId: String? = null,
     val historyFilter: HistoryFilter = HistoryFilter(),
+    /** Eye-icon privacy toggle persisted across app restarts. */
+    val hideBalances: Boolean = false,
+    val analyticsPeriod: AnalyticsPeriod = AnalyticsPeriod.MONTH,
+    val analyticsAnchorDate: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
     /** When archiving the primary account, prompts the user to pick a new primary account. */
     val promptPrimaryAfterArchive: Boolean = false,
 ) {
@@ -105,14 +143,41 @@ data class SakutaUiState(
 
     val settings: AppSettings
         get() = snapshot?.settings ?: AppSettings.DEFAULT
+
+    /**
+     * Resolves default account for a new operation opened from Home:
+     * 1. Selected active account filter on Home (source account for transfers).
+     * 2. Primary active account when «Все счета» is selected.
+     * 3. First visible active account, or first active account if all are hidden.
+     * Never selects archived accounts; returns null when no active accounts exist.
+     */
+    fun resolveDefaultAccountIdForNewOperation(): String? {
+        val active = activeAccounts
+        if (active.isEmpty()) return null
+        val selected = homeAccountFilterId?.takeIf { id -> active.any { it.id == id } }
+        if (selected != null) return selected
+        val primary = settings.primaryAccountId?.takeIf { id -> active.any { it.id == id } }
+        if (primary != null) return primary
+        return active.firstOrNull { !it.hiddenOnHome }?.id ?: active.first().id
+    }
 }
 
 class SakutaViewModel(
     private val repository: LedgerRepository,
+    private val uiPreferences: UiPreferences = InMemoryUiPreferences(),
     private val todayProvider: () -> LocalDate = { LocalDate.now(LedgerConstants.BISHKEK_ZONE) },
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(SakutaUiState(homeDate = todayProvider()))
+    private val _uiState = MutableStateFlow(
+        todayProvider().let { today ->
+            SakutaUiState(
+                homeDate = today,
+                homeSummaryMonth = YearMonth.from(today),
+                analyticsAnchorDate = today,
+                hideBalances = uiPreferences.isBalanceHidden(),
+            )
+        },
+    )
     val uiState: StateFlow<SakutaUiState> = _uiState.asStateFlow()
 
     init {
@@ -172,6 +237,39 @@ class SakutaViewModel(
         _uiState.update { it.copy(homeDate = date) }
     }
 
+    /** Steps ONLY the «За месяц» summary month without mutating balance date or account (TD-06). */
+    fun stepHomeSummaryMonth(deltaMonths: Long) {
+        _uiState.update { current ->
+            current.copy(homeSummaryMonth = current.homeSummaryMonth.plusMonths(deltaMonths))
+        }
+    }
+
+    fun setHomeSummaryMonth(yearMonth: YearMonth) {
+        _uiState.update { it.copy(homeSummaryMonth = yearMonth) }
+    }
+
+    fun toggleHideBalances() {
+        val next = !_uiState.value.hideBalances
+        uiPreferences.setBalanceHidden(next)
+        _uiState.update { it.copy(hideBalances = next) }
+    }
+
+    fun setAnalyticsPeriod(period: AnalyticsPeriod) {
+        _uiState.update { it.copy(analyticsPeriod = period) }
+    }
+
+    fun stepAnalyticsPeriod(delta: Int) {
+        _uiState.update { current ->
+            val nextDate = when (current.analyticsPeriod) {
+                AnalyticsPeriod.WEEK -> current.analyticsAnchorDate.plusWeeks(delta.toLong())
+                AnalyticsPeriod.MONTH -> current.analyticsAnchorDate.plusMonths(delta.toLong())
+                AnalyticsPeriod.QUARTER -> current.analyticsAnchorDate.plusMonths(delta.toLong() * 3L)
+                AnalyticsPeriod.YEAR -> current.analyticsAnchorDate.plusYears(delta.toLong())
+            }
+            current.copy(analyticsAnchorDate = nextDate)
+        }
+    }
+
     fun refreshToday() {
         val nowDate = todayProvider()
         _uiState.update { current ->
@@ -195,7 +293,22 @@ class SakutaViewModel(
         categoryFilter: CategoryFilter = CategoryFilter.All,
     ) {
         val state = _uiState.value
-        val ym = YearMonth.from(state.homeDate)
+        val ym = state.homeSummaryMonth
+        openHistoryForPeriod(
+            fromDate = ym.atDay(1),
+            toDate = ym.atEndOfMonth(),
+            kinds = kinds,
+            categoryFilter = categoryFilter,
+        )
+    }
+
+    fun openHistoryForPeriod(
+        fromDate: LocalDate,
+        toDate: LocalDate,
+        kinds: Set<OperationKind> = emptySet(),
+        categoryFilter: CategoryFilter = CategoryFilter.All,
+    ) {
+        val state = _uiState.value
         _uiState.update {
             it.copy(
                 selectedTab = SakutaTab.HISTORY,
@@ -203,8 +316,8 @@ class SakutaViewModel(
                     accountId = state.homeAccountFilterId,
                     kinds = kinds,
                     categoryFilter = categoryFilter,
-                    periodStart = ym.atDay(1),
-                    periodEnd = ym.atEndOfMonth(),
+                    periodStart = fromDate,
+                    periodEnd = toDate,
                 ),
             )
         }
@@ -446,7 +559,7 @@ class SakutaViewModel(
             }.onSuccess {
                 _uiState.update { it.copy(actionError = null, actionMessage = "Возврат добавлен") }
             }.onFailure { e ->
-                val msg = if (e is LedgerDomainException) e.message else "Не удалось добавить возврат"
+                val msg = sanitizeRefundErrorMessage(e, hideBalances = _uiState.value.hideBalances)
                 _uiState.update { it.copy(actionError = msg) }
             }
         }
@@ -479,6 +592,17 @@ class SakutaViewModel(
         }
     }
 
+    fun reorderHomeSections(fromIndex: Int, toIndex: Int) {
+        val current = _uiState.value.settings.homeSectionOrder.toMutableList()
+        if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) return
+        val item = current.removeAt(fromIndex)
+        current.add(toIndex, item)
+        viewModelScope.launch {
+            runCatching { repository.updateViewSettings(homeSectionOrder = current) }
+                .onFailure { e -> _uiState.update { it.copy(actionError = e.message ?: "Ошибка сохранения порядка") } }
+        }
+    }
+
     fun resetHomeView() {
         viewModelScope.launch {
             runCatching { repository.resetHomeViewSettings() }
@@ -497,6 +621,17 @@ class SakutaViewModel(
     }
 
     companion object {
+        internal fun sanitizeRefundErrorMessage(e: Throwable, hideBalances: Boolean): String {
+            if (e !is LedgerDomainException) return "Не удалось добавить возврат"
+            val raw = e.message.orEmpty()
+            if (raw.contains("Сумма возвратов", ignoreCase = true) && raw.contains("превышает", ignoreCase = true)) {
+                return "Сумма возвратов превышает сумму покупки"
+            }
+            if (hideBalances && raw.any { it.isDigit() }) {
+                return "Не удалось оформить возврат"
+            }
+            return raw.ifBlank { "Не удалось добавить возврат" }
+        }
         fun computeHomeSummary(state: SakutaUiState): HomeUiSummary? {
             val snap = state.snapshot ?: return null
             val activeAccounts = snap.accounts.filter { !it.archived }
@@ -543,7 +678,7 @@ class SakutaViewModel(
                 usePostedDate = false,
             )
 
-            val ym = YearMonth.from(state.homeDate)
+            val ym = state.homeSummaryMonth
             val monthSummary = LedgerCalculator.periodSummary(
                 accountsById = accountsById,
                 operationsById = opsById,
@@ -667,11 +802,115 @@ class SakutaViewModel(
             )
         }
 
-        fun factory(repository: LedgerRepository): ViewModelProvider.Factory =
+        fun computeAnalyticsSummary(state: SakutaUiState): AnalyticsSummaryUi? {
+            val snap = state.snapshot ?: return null
+            val anchor = state.analyticsAnchorDate
+            val (fromDate, toDate, label) = when (state.analyticsPeriod) {
+                AnalyticsPeriod.WEEK -> {
+                    val dow = anchor.dayOfWeek.value.toLong()
+                    val start = anchor.minusDays(dow - 1L)
+                    val end = start.plusDays(6L)
+                    Triple(start, end, "${SakutaFormatters.formatShortDate(start)} – ${SakutaFormatters.formatShortDate(end)}")
+                }
+                AnalyticsPeriod.MONTH -> {
+                    val ym = YearMonth.from(anchor)
+                    Triple(ym.atDay(1), ym.atEndOfMonth(), SakutaFormatters.formatMonth(anchor))
+                }
+                AnalyticsPeriod.QUARTER -> {
+                    val qStartMonth = ((anchor.monthValue - 1) / 3) * 3 + 1
+                    val start = LocalDate.of(anchor.year, qStartMonth, 1)
+                    val end = YearMonth.of(anchor.year, qStartMonth + 2).atEndOfMonth()
+                    val qNum = (qStartMonth - 1) / 3 + 1
+                    Triple(start, end, "$qNum кв. ${anchor.year}")
+                }
+                AnalyticsPeriod.YEAR -> {
+                    Triple(LocalDate.of(anchor.year, 1, 1), LocalDate.of(anchor.year, 12, 31), "${anchor.year} год")
+                }
+            }
+
+            val accountsById = snap.accounts.associateBy { it.id }
+            val opsById = snap.operations.associateBy { it.id }
+            val categoriesById = snap.categories.associateBy { it.id }
+            val filteredAccount = state.homeAccountFilterId?.let { id ->
+                snap.accounts.firstOrNull { it.id == id && !it.archived }
+            }
+            val filterSet = filteredAccount?.id?.let { setOf(it) }
+
+            val periodSummary = LedgerCalculator.periodSummary(
+                accountsById = accountsById,
+                operationsById = opsById,
+                postings = snap.postings,
+                fromDate = fromDate,
+                toDate = toDate,
+                accountIdsFilter = filterSet,
+            )
+
+            val seenOpIds = HashSet<String>()
+            var expenseCount = 0L
+            var maxExpense = 0L
+            for (posting in snap.postings) {
+                if (posting.status == PostingStatus.CANCELLED) continue
+                if (filterSet != null && posting.accountId !in filterSet) continue
+                val acc = accountsById[posting.accountId] ?: continue
+                val op = opsById[posting.operationId] ?: continue
+                if (op.cancelled) continue
+                if (op.occurredOn < acc.openingOn || op.occurredOn < fromDate || op.occurredOn > toDate) continue
+                seenOpIds.add(op.id)
+                if ((op.kind == OperationKind.EXPENSE || op.kind == OperationKind.FEE) && posting.signedMinor < 0L) {
+                    val absVal = CheckedMoneyMath.negateExact(posting.signedMinor)
+                    expenseCount++
+                    if (absVal > maxExpense) maxExpense = absVal
+                }
+            }
+            val opCount = seenOpIds.size
+            val avgExpense = if (expenseCount > 0L) periodSummary.grossExpenseMinor / expenseCount else 0L
+
+            val positiveTotalBig = periodSummary.categoryNetExpenses.values
+                .filter { it > 0L }
+                .fold(BigInteger.ZERO) { acc, v -> acc.add(BigInteger.valueOf(v)) }
+            val breakdown = periodSummary.categoryNetExpenses.entries
+                .sortedByDescending { it.value }
+                .map { (catId, amount) ->
+                    val name = catId?.let { categoriesById[it]?.name } ?: "Без категории"
+                    val share = if (positiveTotalBig > BigInteger.ZERO && amount > 0L) {
+                        BigInteger.valueOf(amount)
+                            .multiply(BigInteger.valueOf(100L))
+                            .divide(positiveTotalBig)
+                            .toInt()
+                            .coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    CategoryBreakdownUi(
+                        categoryId = catId,
+                        name = name,
+                        netExpenseMinor = amount,
+                        sharePercent = share,
+                    )
+                }
+
+            return AnalyticsSummaryUi(
+                periodLabel = label,
+                fromDate = fromDate,
+                toDate = toDate,
+                filteredAccountId = filteredAccount?.id,
+                filteredAccountName = filteredAccount?.name,
+                summary = periodSummary,
+                operationCount = opCount,
+                averageExpenseMinor = avgExpense,
+                maxExpenseMinor = maxExpense,
+                categories = breakdown,
+            )
+        }
+
+        fun factory(
+            repository: LedgerRepository,
+            uiPreferences: UiPreferences = InMemoryUiPreferences(),
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                    SakutaViewModel(repository) as T
+                    SakutaViewModel(repository, uiPreferences) as T
             }
     }
 }

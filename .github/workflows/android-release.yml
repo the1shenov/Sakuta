@@ -1,0 +1,271 @@
+name: Android Personal Release (Signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: "Optional exact commit SHA on main to build & sign (leave empty for current main HEAD)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-unsigned-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      expected_cert_sha256: ${{ steps.meta.outputs.expected_cert_sha256 }}
+      key_alias: ${{ steps.meta.outputs.key_alias }}
+      unsigned_apk_name: ${{ steps.align.outputs.unsigned_apk_name }}
+
+    steps:
+      - name: Enforce trusted main ref
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "ERROR: Personal release workflow may only run from refs/heads/main (got ${GITHUB_REF})." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify commit SHA and version metadata
+        id: meta
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ -n "${EXPECTED_SHA:-}" ]; then
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "ERROR: Invalid expected_sha format (must be 40-char hex SHA)" >&2
+              exit 1
+            fi
+            EXPECTED_SHA_LOWER="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
+            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA_LOWER" ]; then
+              echo "ERROR: Expected SHA $EXPECTED_SHA_LOWER but checked out $ACTUAL_SHA" >&2
+              exit 1
+            fi
+          fi
+          VERSION_NAME="$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '[:space:]')"
+          VERSION_CODE="$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '[:space:]')"
+          EXPECTED_CERT="$(tr -d '[:space:]' < signing/expected-release-cert-sha256.txt | tr 'A-F' 'a-f')"
+          KEY_ALIAS="$(tr -d '[:space:]' < signing/release-key-alias.txt)"
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ] || ! [[ "$EXPECTED_CERT" =~ ^[0-9a-f]{64}$ ]] || [ -z "$KEY_ALIAS" ]; then
+            echo "ERROR: Incomplete or invalid version.properties / signing metadata" >&2
+            exit 1
+          fi
+          {
+            echo "commit_sha=$ACTUAL_SHA"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+            echo "expected_cert_sha256=$EXPECTED_CERT"
+            echo "key_alias=$KEY_ALIAS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Ensure Android SDK 37.2 & Build Tools 36.0.0
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "build-tools;36.0.0" "platforms;android-37.2"
+
+      - name: Run unit tests, lint, and assemble unsigned release APK (no signing secrets)
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon \
+            :app:testDebugUnitTest \
+            :app:lintDebug \
+            :app:assembleRelease
+
+      - name: Align and verify unsigned release APK
+        id: align
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ZIPALIGN="$SDK_ROOT/build-tools/36.0.0/zipalign"
+          APKANALYZER="$(find "$SDK_ROOT/cmdline-tools" -name apkanalyzer -type f 2>/dev/null | head -n 1)"
+          RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          APP_ID="$("$APKANALYZER" manifest application-id "$RAW_APK")"
+          DEBUGGABLE="$("$APKANALYZER" manifest debuggable "$RAW_APK")"
+          VER_CODE="$("$APKANALYZER" manifest version-code "$RAW_APK")"
+          VER_NAME="$("$APKANALYZER" manifest version-name "$RAW_APK")"
+          if [ "$APP_ID" != "com.the1shenov.sakuta" ]; then
+            echo "ERROR: Unexpected applicationId: $APP_ID" >&2
+            exit 1
+          fi
+          if [ "$DEBUGGABLE" != "false" ]; then
+            echo "ERROR: Release APK must have debuggable=false, got: $DEBUGGABLE" >&2
+            exit 1
+          fi
+          if [ "$VER_CODE" != "${{ steps.meta.outputs.version_code }}" ] || [ "$VER_NAME" != "${{ steps.meta.outputs.version_name }}" ]; then
+            echo "ERROR: Manifest version ($VER_NAME/$VER_CODE) mismatches version.properties" >&2
+            exit 1
+          fi
+          PERMS="$("$APKANALYZER" manifest permissions "$RAW_APK")"
+          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: INTERNET permission must not be present" >&2
+            exit 1
+          fi
+          OUT_DIR="release-unsigned"
+          mkdir -p "$OUT_DIR"
+          UNSIGNED_NAME="sakuta-release-${VER_NAME}-${VER_CODE}-unsigned.apk"
+          "$ZIPALIGN" -p -f -v 4 "$RAW_APK" "$OUT_DIR/$UNSIGNED_NAME" >/dev/null
+          "$ZIPALIGN" -c -v 4 "$OUT_DIR/$UNSIGNED_NAME" >/dev/null
+          (cd "$OUT_DIR" && sha256sum "$UNSIGNED_NAME") > "$OUT_DIR/${UNSIGNED_NAME}.sha256"
+          echo "unsigned_apk_name=$UNSIGNED_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified unsigned release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sakuta-release-unsigned
+          path: |
+            release-unsigned/sakuta-release-*-unsigned.apk
+            release-unsigned/sakuta-release-*-unsigned.apk.sha256
+          retention-days: 1
+
+  sign-and-verify-release:
+    needs: [build-unsigned-release]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: sakuta-release
+    timeout-minutes: 10
+
+    steps:
+      - name: Download verified unsigned release artifact (no Gradle or untrusted code executed here)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sakuta-release-unsigned
+          path: unsigned
+
+      - name: Ensure Android Build Tools 36.0.0
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "build-tools;36.0.0"
+
+      - name: Sign and strictly verify personal Release APK
+        env:
+          SAKUTA_KEYSTORE_B64: ${{ secrets.SAKUTA_KEYSTORE_B64 }}
+          SAKUTA_STORE_PASSWORD: ${{ secrets.SAKUTA_STORE_PASSWORD }}
+          SAKUTA_KEY_PASSWORD: ${{ secrets.SAKUTA_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ needs.build-unsigned-release.outputs.expected_cert_sha256 }}
+          KEY_ALIAS: ${{ needs.build-unsigned-release.outputs.key_alias }}
+          VERSION_NAME: ${{ needs.build-unsigned-release.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build-unsigned-release.outputs.version_code }}
+          COMMIT_SHA: ${{ needs.build-unsigned-release.outputs.commit_sha }}
+          UNSIGNED_APK_NAME: ${{ needs.build-unsigned-release.outputs.unsigned_apk_name }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          if [ -z "${SAKUTA_KEYSTORE_B64:-}" ] || [ -z "${SAKUTA_STORE_PASSWORD:-}" ] || [ -z "${SAKUTA_KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Missing signing secrets in sakuta-release environment" >&2
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ZIPALIGN="$SDK_ROOT/build-tools/36.0.0/zipalign"
+          APKSIGNER="$SDK_ROOT/build-tools/36.0.0/apksigner"
+          APKANALYZER="$(find "$SDK_ROOT/cmdline-tools" -name apkanalyzer -type f 2>/dev/null | head -n 1)"
+
+          (cd unsigned && sha256sum -c "${UNSIGNED_APK_NAME}.sha256")
+          "$ZIPALIGN" -c -v 4 "unsigned/${UNSIGNED_APK_NAME}" >/dev/null
+
+          # Verify unsigned APK manifest independently BEFORE decoding signing key.
+          PRE_APP_ID="$("$APKANALYZER" manifest application-id "unsigned/${UNSIGNED_APK_NAME}")"
+          PRE_DEBUGGABLE="$("$APKANALYZER" manifest debuggable "unsigned/${UNSIGNED_APK_NAME}")"
+          PRE_VER_CODE="$("$APKANALYZER" manifest version-code "unsigned/${UNSIGNED_APK_NAME}")"
+          PRE_VER_NAME="$("$APKANALYZER" manifest version-name "unsigned/${UNSIGNED_APK_NAME}")"
+          PRE_PERMS="$("$APKANALYZER" manifest permissions "unsigned/${UNSIGNED_APK_NAME}")"
+          if [ "$PRE_APP_ID" != "com.the1shenov.sakuta" ] || [ "$PRE_DEBUGGABLE" != "false" ] || [ "$PRE_VER_CODE" != "$VERSION_CODE" ] || [ "$PRE_VER_NAME" != "$VERSION_NAME" ]; then
+            echo "ERROR: Pre-sign APK manifest verification failed" >&2
+            exit 1
+          fi
+          if echo "$PRE_PERMS" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: INTERNET permission detected in unsigned APK before signing" >&2
+            exit 1
+          fi
+
+          TMP_KEY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_KEY_DIR"' EXIT
+          chmod 700 "$TMP_KEY_DIR"
+          KEYSTORE_PATH="$TMP_KEY_DIR/sakuta-release.p12"
+          printf '%s' "$SAKUTA_KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          mkdir -p signed
+          SIGNED_NAME="sakuta-release-${VERSION_NAME}-${VERSION_CODE}.apk"
+          SIGNED_PATH="signed/${SIGNED_NAME}"
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:SAKUTA_STORE_PASSWORD \
+            --key-pass env:SAKUTA_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_PATH" \
+            "unsigned/${UNSIGNED_APK_NAME}"
+
+          # Immediately remove temporary keystore before verification output
+          rm -rf "$TMP_KEY_DIR"
+
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$SIGNED_PATH")"
+          echo "$VERIFY_OUT"
+          ACTUAL_CERT="$(printf '%s\n' "$VERIFY_OUT" | grep -i 'certificate SHA-256 digest:' | head -n 1 | awk '{print tolower($NF)}')"
+          if [ "$ACTUAL_CERT" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "ERROR: Signed APK cert SHA-256 ($ACTUAL_CERT) != expected ($EXPECTED_CERT_SHA256)" >&2
+            rm -f "$SIGNED_PATH"
+            exit 1
+          fi
+
+          APP_ID="$("$APKANALYZER" manifest application-id "$SIGNED_PATH")"
+          DEBUGGABLE="$("$APKANALYZER" manifest debuggable "$SIGNED_PATH")"
+          VER_CODE="$("$APKANALYZER" manifest version-code "$SIGNED_PATH")"
+          VER_NAME="$("$APKANALYZER" manifest version-name "$SIGNED_PATH")"
+          PERMS="$("$APKANALYZER" manifest permissions "$SIGNED_PATH")"
+
+          echo "Verified Release APK: id=$APP_ID debuggable=$DEBUGGABLE versionName=$VER_NAME versionCode=$VER_CODE"
+          if [ "$APP_ID" != "com.the1shenov.sakuta" ] || [ "$DEBUGGABLE" != "false" ] || [ "$VER_CODE" != "$VERSION_CODE" ] || [ "$VER_NAME" != "$VERSION_NAME" ]; then
+            echo "ERROR: Signed APK manifest verification failed" >&2
+            rm -f "$SIGNED_PATH"
+            exit 1
+          fi
+          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: INTERNET permission detected in signed APK" >&2
+            rm -f "$SIGNED_PATH"
+            exit 1
+          fi
+
+          (cd signed && sha256sum "$SIGNED_NAME") | tee "signed/${SIGNED_NAME}.sha256"
+          printf 'commit=%s\nversionName=%s\nversionCode=%s\ncertSha256=%s\n' \
+            "$COMMIT_SHA" "$VERSION_NAME" "$VERSION_CODE" "$ACTUAL_CERT" > "signed/${SIGNED_NAME}.meta.txt"
+
+      - name: Upload signed personal Release APK artifact (private to workflow run; no public GitHub Release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sakuta-release-${{ needs.build-unsigned-release.outputs.version_name }}-${{ needs.build-unsigned-release.outputs.version_code }}
+          path: |
+            signed/sakuta-release-*.apk
+            signed/sakuta-release-*.apk.sha256
+            signed/sakuta-release-*.apk.meta.txt
+          retention-days: 14

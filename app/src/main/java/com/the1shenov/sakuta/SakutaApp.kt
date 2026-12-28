@@ -4,6 +4,8 @@ import android.app.Application
 import com.the1shenov.sakuta.data.DraftStore
 import com.the1shenov.sakuta.data.LedgerRepository
 import com.the1shenov.sakuta.data.SakutaDatabase
+import com.the1shenov.sakuta.data.SharedPrefsUiPreferences
+import com.the1shenov.sakuta.data.UiPreferences
 
 class SakutaApp : Application() {
     val database: SakutaDatabase by lazy {
@@ -16,5 +18,9 @@ class SakutaApp : Application() {
 
     val draftStore: DraftStore by lazy {
         DraftStore(database)
+    }
+
+    val uiPreferences: UiPreferences by lazy {
+        SharedPrefsUiPreferences(this)
     }
 }

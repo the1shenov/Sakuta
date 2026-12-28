@@ -1,38 +1,30 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-28 (этап S3, после архитектурного ревью и аудита `gpt-6.3-astra --effort high`, ветка `s3/ui-and-manual-entry`)
+Последнее обновление: 2026-12-29 (этап **S3.2 — Stabilization & Permanent Personal Release**, ветка `s3.1/ui-polish`, PR #5, версия `0.0.4` / `versionCode = 4`, правки по аудиту GPT-6.3 Astra)
 
-## 1. Цель этапа S3
-Реализовать ручной ввод, экраны «Главная» (компактный дашборд в чёрно-бело-красно-серой теме), «История», «Счета», «Настройки», аналитику месяца, локальные черновики вне журнала, защиту от двойного тапа/сбоев (T11), конфликтов версий/поколений (T12) и скрытие счетов/переименование категорий/темы/TalkBack (T13).
+## 1. Цель этапа S3.2
+Закрыть дефекты аудита S3.1 (TD-03, TD-04/12, TD-05, TD-06, TD-09), заменить иконку приложения на адаптивный векторный знак Sakuta (обычная, круглая, monochrome), наладить постоянную подпись личного **Release**-пакета `com.the1shenov.sakuta` (без `.debug`) и подготовить проверенную пару APK **A → B** для обновления поверх без потери данных на Redmi Note 14 Pro 4G.
 
 ## 2. Среда исполнения
-- **Тип:** Android ARM64 (`aarch64`, `com.agy` sandbox).
-- **JDK / Android SDK:** отсутствуют локально на устройстве — сборка и прогон JVM/Robolectric тестов выполняются через GitHub Actions CI (`.github/workflows/android-debug.yml`) после пуша ветки с разрешения владельца.
-- **Аудит и дизайн:** `codex-cli 0.177.4` (`gpt-6.3-astra`, `reasoning_effort = high`) + визуальный макет Nano Banana.
+- **Локально (телефон):** Android ARM64 (`aarch64`, `com.agy` sandbox). Установлены `openjdk-21` (`keytool`), `apksigner 37.0.0`, `aapt2 16.0.0.4-4`, `gh`. Android SDK/эмулятор локально отсутствуют.
+- **CI (GitHub Actions, Ubuntu x64):**
+  - PR CI (`.github/workflows/android-debug.yml`) — без секретов; прогоняет `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверку манифеста.
+  - Personal Release (`.github/workflows/android-release.yml`) — только `workflow_dispatch` с `main`; неподписанная сборка в Job 1, изолированная подпись и верификация сертификата в Job 2 с окружением `sakuta-release` (ограничено веткой `main`).
+- **Инструментальные тесты (`:app:connectedDebugAndroidTest`) и эмулятор:** НЕ запускались (нет подключённого эмулятора/ADB в среде сборки; сборка `assembleDebugAndroidTest` не заменяет запуск).
 
-## 3. Ключевые решения S3 и итоги двух проходов `gpt-6.3-astra --effort high`
-- **Схема Room v2 сохранена без изменений** (миграция не потребовалась):
-  - `DraftStore` хранит черновики в таблице `drafts` вне журнала; `SavedStateHandle` хранит только ID (`draftId`, `editingOperationId`).
-  - Детерминированные `commandId`/`operationId`/`postingId` выводятся из `DraftEntity.id` (UUID); `commitDraft` в одной транзакции Room записывает операцию, `Receipt` и удаляет черновик. Поздние автосохранения используют `updateExisting` с проверкой `generation` и не воскрешают удалённый черновик.
-  - Ручные операции по счёту `MBANK` создаются в статусе `PENDING` (`postedOn = null`), чтобы сразу учитываться в «По записям», но не конфликтовать с банковской сверкой (T08).
-- **Единый источник истины и дизайн (iOS-стиль, строго чёрный + белый):**
-  - `AccountEntity.hiddenOnHome` — источник истины для видимости счёта; `SettingsEntity.primaryAccountId` синхронизируется транзакционно с `AccountEntity.isPrimary` и очищается при архивации основного счёта.
-  - По референсам владельца `SakutaTheme` переведена на строгую монохромную iOS-палитру (только чистый OLED-чёрный `#000000` без серо-фиолетового оттенка и чистый белый `#FFFFFF`, контраст 21:1, режимы `DARK` / `LIGHT` / `SYSTEM`): белая Hero-карточка баланса на `#000000` с пилл-чипами счетов и круглыми чёрными быстрыми действиями, тёмные `#080808`-карточки с тонкой обводкой `#1F1F1F` и плавающая iOS-пилюля навигации с центральной белой кнопкой `+`.
-- **Исправления по аудиту Astra 6.3 (`--effort high`):**
-  - Исправлен API `MoneyParser.parseTyiyn()` / `AmountParseResult.Valid.minorUnits` во всех файлах S3.
-  - Добавлены: восстановление редактора после смерти процесса (`restoreIfNeeded`), синхронный сброс состояния перед открытием формы, проверка `expectedGeneration` + `expectedOriginalVersion` при оформлении возврата, `BackHandler` для сохранения позиции истории, `CheckedMoneyMath.addExact` для суммы скрытых счетов, мульти-фильтр типов (`EXPENSE+FEE`, `EXPENSE+FEE+REFUND`), наследование категории возврата в истории, нейтральный знак перевода в общем списке, обновление гражданской даты `Asia/Bishkek`, обработка ошибок хранилища без падения UI.
+## 3. Что исправлено в S3.2
+- **TD-06 (`SakutaViewModel.kt`, `HomeScreen.kt`, `MainActivity.kt`):** разделены дата остатка (`homeDate`) и месяц сводки (`homeSummaryMonth: YearMonth`). Стрелки «За месяц» меняют только сводку и детализацию перехода в Историю; баланс, дата остатка, выбранный счёт и последние операции не меняются; выбранный месяц не сбрасывается при обновлении БД и `refreshToday()`.
+- **TD-04/12 (`OperationEditorViewModel.kt`, `OperationEditorScreen.kt`, `MainActivity.kt`):** явное закрытие (`onExplicitClose`) удаляет нетронутый пустой черновик и сохраняет черновик с любым вводом (сумма, заметка, дата, категория, комиссия, сменённый счёт). При открытии новой операции другого типа/счёта поверх непустого черновика показывается диалог выбора («Продолжить» / «Начать новое») без молчаливой потери данных. Пересоздание Activity сохраняет `KEY_DRAFT_ID`/`KEY_EDIT_OP_ID` и восстанавливает без подмены счёта; защита T11/T12 сохранена.
+- **Счёт по умолчанию и TD-09 (`SakutaViewModel.kt`, `AnalyticsScreen.kt`, `OperationEditorScreen.kt`):** для новой операции с Главной подставляется выбранный активный счёт (для перевода — как источник), при «Все счета» — основной активный; архивные счета исключены; перевод самому себе запрещён; при отсутствии счетов / <2 счетов для перевода выводятся понятные подсказки. На экране «Аналитика» отображается фактический фильтр счёта с чипами переключения и кнопкой сброса.
+- **TD-05 (`AmountInputEditor.kt`, `OperationEditorScreen.kt`):** ввод суммы переведён на `BasicTextField` с курсором, выделением, правкой в середине, системным меню и кнопкой явной вставки (без чтения буфера в фоне), при сохранении встроенной цифровой клавиатуры и единой валидации `MoneyParser` без молчаливого округления или изменения неоднозначного ввода.
+- **TD-03 (`HomeScreen.kt`, `SakutaFormatters.kt`):** удалена конвертация `Long → Float` на карточке баланса; используется мягкая смена точных строк (и мгновенная смена без фейда при скрытии сумм); TalkBack-описания скрытых элементов не содержат цифр.
+- **Иконка и различимость пакетов:** старое белое кольцо заменено на адаптивную стеклянную `S` из согласованного SVG (`ic_launcher_foreground.xml`, `ic_launcher_monochrome.xml`, `ic_launcher.xml`, `ic_launcher_round.xml`, `AndroidManifest.xml`). Debug-сборка отображается в лаунчере как `Sakuta Debug`, Release — как `Sakuta`.
+- **Постоянный Release и версионирование:** единый источник истины `version.properties` (`0.0.3` / `3`), создан постоянный личный ключ PKCS12 RSA-3072 (alias `sakuta-release`, срок 50 лет), проверена резервная копия вне Antigravity/Sakuta, настроено окружение `sakuta-release` (только `main`) с секретами, закреплён публичный SHA-256 сертификата в `signing/expected-release-cert-sha256.txt`.
 
-## 4. Ключевые файлы S3
-- `app/src/main/java/com/the1shenov/sakuta/data/{DraftStore,LedgerDaos,LedgerRepository}.kt`
-- `app/src/main/java/com/the1shenov/sakuta/SakutaApp.kt`
-- `app/src/main/java/com/the1shenov/sakuta/ui/{SakutaTheme,SakutaFormatters,SakutaViewModel,OperationEditorViewModel,HomeScreen,HistoryScreen,AccountsAndSettingsScreens,OperationEditorScreen,MainActivity}.kt`
-- `app/src/test/java/com/the1shenov/sakuta/ui/S3ScenariosT11ToT13Test.kt`
+## 4. Тесты и ограничения
+- **Unit + Robolectric (JVM/CI):** T01–T13 + S3.1 + 5 новых регрессионных наборов `S32StabilizationRegressionTest` (TD-03, TD-04/12, TD-05, TD-06, TD-09).
+- **Не проверено автоматически:** реальное обновление A → B с сохранением пользовательских данных на Android (нет эмулятора) и `connectedDebugAndroidTest` — требуется ручная проверка владельцем на Redmi Note 14 Pro 4G (инструкция в финальном отчёте и `RELEASING.md`).
 
-## 5. Проверки
-| Проверка | Среда | Статус |
-|---|---|---|
-| Архитектурное ревью + статический аудит кода | `gpt-6.3-astra` (`high`) | Пройдено, все 13 замечаний (P0–P1) исправлены |
-| `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` | Локально (Android ARM64) | Пропущено (нет JDK/SDK локально; требуется запуск в GitHub Actions CI) |
-
-## 6. Блокер / Следующее действие
-Локально нет JDK/SDK. С согласия владельца: закоммитить и запушить `s3/ui-and-manual-entry`, открыть PR #4, дождаться зелёного CI (`android-debug.yml`, включая тесты T11–T13) и проверить APK на Redmi.
+## 5. Блокеры и следующее действие
+- **Блокер до штатного cloud-выпуска:** `.github/workflows/android-release.yml` заработает через `workflow_dispatch` только после merge PR #5 в `main`. До merge обе проверенные Release-сборки (`A` `0.0.2/2` и `B` `0.0.3/3`) подписаны локально тем же постоянным ключом.
+- **Следующее действие:** ручная проверка владельцем на Redmi (сохранить пароль ключа в менеджер паролей и удалить временный файл, установить A → создать тестовые данные → обновить до B → проверить сохранность данных и UI), затем решение о merge PR #5.

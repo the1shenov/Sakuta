@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pure white silhouette for Android 13+ themed / monochrome launcher icons. -->
+    <group
+        android:translateX="18.81"
+        android:translateY="19.29"
+        android:scaleX="0.138"
+        android:scaleY="0.138">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M112,184 Q112,172 124,160 L212,82 Q220,74 234,74 H375 Q396,74 399,93 Q401,106 389,117 L318,179 Q310,186 295,186 H127 L353,241 Q377,247 377,272 V292 Q377,310 365,322 L286,392 Q275,402 259,402 H126 Q103,402 104,382 Q104,370 116,359 L182,302 Q190,295 204,295 H364 L137,240 Q112,234 112,211 Z M232,101 h98 a11,11 0 0,1 0,22 h-98 a11,11 0 0,1 0,-22 Z M190,141 h110 a11,11 0 0,1 0,22 H190 a11,11 0 0,1 0,-22 Z M207,317 h107 a11,11 0 0,1 0,22 H207 a11,11 0 0,1 0,-22 Z M171,356 h99 a11,11 0 0,1 0,22 H171 a11,11 0 0,1 0,-22 Z"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="3"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M325,208 L402,132 M117,425 H270 Q286,425 297,414 L375,344"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="11"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>
