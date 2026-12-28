@@ -302,7 +302,7 @@ class S41FullBackupRestoreTest {
         repo.updateViewSettings(
             themeMode = ThemeMode.DARK,
             recentLimit = 12,
-            homeSectionOrder = listOf(HomeSection.RECENT, HomeSection.SUMMARY, HomeSection.BALANCE, HomeSection.LAST_STATEMENT),
+            homeSectionOrder = listOf(HomeSection.RECENT_OPERATIONS, HomeSection.MONTH_SUMMARY, HomeSection.BALANCE, HomeSection.LAST_STATEMENT),
             expectedGeneration = 1L,
         )
 
