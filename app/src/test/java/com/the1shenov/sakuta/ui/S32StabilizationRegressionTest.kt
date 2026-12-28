@@ -74,7 +74,7 @@ class S32StabilizationRegressionTest {
             val gen = repo.getDatasetMeta().generation
             repo.createAccount(
                 "c_mbank",
-                Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000_00L, openingOn = LocalDate.of(2026, 2, 1), isPrimary = true),
+                Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 10_000_000L, openingOn = LocalDate.of(2026, 2, 1), isPrimary = true),
                 gen,
             )
             repo.setPrimaryAccount("c_prim", "mbank", gen)
@@ -87,7 +87,7 @@ class S32StabilizationRegressionTest {
             val initialSummary = SakutaViewModel.computeHomeSummary(vm.uiState.value)!!
             assertEquals(today, vm.uiState.value.homeDate)
             assertEquals(YearMonth.of(2026, 3), vm.uiState.value.homeSummaryMonth)
-            assertEquals(100_037_500L, initialSummary.totalBalanceMinor)
+            assertEquals(10_037_500L, initialSummary.totalBalanceMinor)
             assertEquals(50_000L, initialSummary.monthSummary.incomeMinor)
             assertEquals(0L, initialSummary.monthSummary.netExpenseMinor)
             assertEquals(2, initialSummary.recentOperations.size)
@@ -97,7 +97,7 @@ class S32StabilizationRegressionTest {
             val febSummary = SakutaViewModel.computeHomeSummary(vm.uiState.value)!!
             assertEquals(today, vm.uiState.value.homeDate)
             assertEquals(YearMonth.of(2026, 2), vm.uiState.value.homeSummaryMonth)
-            assertEquals(100_037_500L, febSummary.totalBalanceMinor)
+            assertEquals(10_037_500L, febSummary.totalBalanceMinor)
             assertFalse(febSummary.hasIncompleteHistory)
             assertEquals(0L, febSummary.monthSummary.incomeMinor)
             assertEquals(12_500L, febSummary.monthSummary.netExpenseMinor)
@@ -108,7 +108,7 @@ class S32StabilizationRegressionTest {
             val preOpenSummary = SakutaViewModel.computeHomeSummary(vm.uiState.value)!!
             assertEquals(YearMonth.of(2026, 1), vm.uiState.value.homeSummaryMonth)
             assertEquals(today, vm.uiState.value.homeDate)
-            assertEquals(100_037_500L, preOpenSummary.totalBalanceMinor)
+            assertEquals(10_037_500L, preOpenSummary.totalBalanceMinor)
             assertFalse(preOpenSummary.hasIncompleteHistory)
             assertEquals(0L, preOpenSummary.monthSummary.netExpenseMinor)
 
@@ -128,7 +128,7 @@ class S32StabilizationRegressionTest {
             vm.refreshToday()
             advanceUntilIdle()
             assertEquals(YearMonth.of(2026, 2), vm.uiState.value.homeSummaryMonth)
-            assertEquals(100_036_500L, SakutaViewModel.computeHomeSummary(vm.uiState.value)!!.totalBalanceMinor)
+            assertEquals(10_036_500L, SakutaViewModel.computeHomeSummary(vm.uiState.value)!!.totalBalanceMinor)
 
             // Return back to current month.
             vm.stepHomeSummaryMonth(+1)
