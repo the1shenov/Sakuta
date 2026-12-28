@@ -1,0 +1,84 @@
+package com.the1shenov.sakuta.ui
+
+import com.the1shenov.sakuta.data.HomeSection
+import com.the1shenov.sakuta.data.ThemeMode
+import com.the1shenov.sakuta.domain.AccountKind
+import com.the1shenov.sakuta.domain.MoneyParser
+import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.domain.ReconciliationStatus
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+object SakutaFormatters {
+    private val ruLocale = Locale("ru", "RU")
+    private val fullDateFormatter = DateTimeFormatter.ofPattern("d MMMM yyyy", ruLocale)
+    private val shortDateFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy", ruLocale)
+    private val monthFormatter = DateTimeFormatter.ofPattern("LLLL yyyy", ruLocale)
+
+    fun formatFullDate(date: LocalDate): String = date.format(fullDateFormatter)
+
+    fun formatShortDate(date: LocalDate): String = date.format(shortDateFormatter)
+
+    fun formatMonth(date: LocalDate): String =
+        YearMonth.from(date).format(monthFormatter).replaceFirstChar { it.uppercase(ruLocale) }
+
+    fun formatSignedKgs(signedMinor: Long): String = when {
+        signedMinor > 0L -> "+${MoneyParser.formatKgs(signedMinor)}"
+        else -> MoneyParser.formatKgs(signedMinor)
+    }
+
+    fun operationKindLabel(kind: OperationKind): String = when (kind) {
+        OperationKind.EXPENSE -> "Расход"
+        OperationKind.INCOME -> "Доход"
+        OperationKind.TRANSFER -> "Перевод"
+        OperationKind.REFUND -> "Возврат"
+        OperationKind.FEE -> "Комиссия"
+    }
+
+    fun accountKindLabel(kind: AccountKind): String = when (kind) {
+        AccountKind.MBANK -> "MBANK"
+        AccountKind.CASH -> "Наличные"
+        AccountKind.TRANSIT -> "Тулпар / Транспорт"
+        AccountKind.CARD -> "Карта"
+        AccountKind.OTHER -> "Другой"
+    }
+
+    fun reconciliationStatusLabel(status: ReconciliationStatus): String = when (status) {
+        ReconciliationStatus.RECONCILED -> "Сверено"
+        ReconciliationStatus.DISCREPANCY -> "Расхождение"
+        ReconciliationStatus.UNMATCHED_POSTINGS -> "Есть несвязанные движения"
+        ReconciliationStatus.INVALID_OPENING -> "Неверный начальный остаток"
+        ReconciliationStatus.CONFLICTS_PRESENT -> "Есть конфликты"
+        ReconciliationStatus.UNKNOWN_DATE_SEMANTICS -> "Неизвестные даты"
+        ReconciliationStatus.ARITHMETIC_MISMATCH -> "Ошибка арифметики выписки"
+        ReconciliationStatus.STALE -> "Требует перепроверки"
+    }
+
+    fun themeModeLabel(mode: ThemeMode): String = when (mode) {
+        ThemeMode.DARK -> "Тёмная"
+        ThemeMode.LIGHT -> "Светлая"
+        ThemeMode.SYSTEM -> "Системная"
+    }
+
+    fun homeSectionLabel(section: HomeSection): String = when (section) {
+        HomeSection.BALANCE -> "По записям (остаток)"
+        HomeSection.LAST_STATEMENT -> "Последняя выписка"
+        HomeSection.MONTH_SUMMARY -> "Сводка месяца"
+        HomeSection.RECENT_OPERATIONS -> "Недавние операции"
+    }
+
+    /**
+     * TalkBack description combining type, amount, account, and date in one logical phrase (AGENTS.md §5).
+     */
+    fun operationTalkBackDescription(row: OperationRowUi): String {
+        val kind = operationKindLabel(row.operation.kind)
+        val amount = formatSignedKgs(row.primaryAmountMinor)
+        val cat = row.categoryName ?: "Без категории"
+        val date = formatShortDate(row.operation.occurredOn)
+        val notePart = if (row.operation.note.isNotBlank()) ", ${row.operation.note}" else ""
+        val cancelledPart = if (row.operation.cancelled) ", отменена" else ""
+        return "$kind, $amount, $cat, счёт ${row.accountLabel}, $date$notePart$cancelledPart"
+    }
+}

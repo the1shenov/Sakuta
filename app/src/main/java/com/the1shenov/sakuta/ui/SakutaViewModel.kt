@@ -1,0 +1,677 @@
+package com.the1shenov.sakuta.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.the1shenov.sakuta.data.AppSettings
+import com.the1shenov.sakuta.data.HomeSection
+import com.the1shenov.sakuta.data.LedgerRepository
+import com.the1shenov.sakuta.data.LedgerSnapshot
+import com.the1shenov.sakuta.data.ThemeMode
+import com.the1shenov.sakuta.domain.Account
+import com.the1shenov.sakuta.domain.AccountKind
+import com.the1shenov.sakuta.domain.AmountParseResult
+import com.the1shenov.sakuta.domain.Category
+import com.the1shenov.sakuta.domain.CategoryKind
+import com.the1shenov.sakuta.domain.CheckedMoneyMath
+import com.the1shenov.sakuta.domain.LedgerCalculator
+import com.the1shenov.sakuta.domain.LedgerConstants
+import com.the1shenov.sakuta.domain.LedgerDomainException
+import com.the1shenov.sakuta.domain.MoneyParser
+import com.the1shenov.sakuta.domain.Operation
+import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.domain.PeriodSummary
+import com.the1shenov.sakuta.domain.Posting
+import com.the1shenov.sakuta.domain.PostingStatus
+import com.the1shenov.sakuta.domain.Reconciliation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.YearMonth
+import java.util.UUID
+
+enum class SakutaTab {
+    HOME,
+    HISTORY,
+    ACCOUNTS,
+}
+
+sealed interface CategoryFilter {
+    data object All : CategoryFilter
+    data object Uncategorized : CategoryFilter
+    data class ById(val categoryId: String) : CategoryFilter
+}
+
+data class HistoryFilter(
+    val searchQuery: String = "",
+    val accountId: String? = null,
+    val kinds: Set<OperationKind> = emptySet(),
+    val categoryFilter: CategoryFilter = CategoryFilter.All,
+    val periodStart: LocalDate? = null,
+    val periodEnd: LocalDate? = null,
+    val includeCancelled: Boolean = false,
+)
+
+data class AccountBalanceUi(
+    val account: Account,
+    /** Null when selectedDate < account.openingOn (incomplete history, distinct from 0). */
+    val balanceMinorOrNull: Long?,
+    val latestReconciliation: Reconciliation?,
+)
+
+data class HomeUiSummary(
+    val totalBalanceMinor: Long,
+    val hasIncompleteHistory: Boolean,
+    val hiddenAccountsCount: Int,
+    val hiddenBalanceMinor: Long,
+    val monthSummary: PeriodSummary,
+    val accountBalances: List<AccountBalanceUi>,
+    val recentOperations: List<OperationRowUi>,
+    val latestReconciliation: Reconciliation?,
+)
+
+data class OperationRowUi(
+    val operation: Operation,
+    val postings: List<Posting>,
+    val primaryAmountMinor: Long,
+    /** True when displaying a transfer across all accounts (neutral sign, no leading +/-). */
+    val isNeutralTransfer: Boolean = false,
+    val accountLabel: String,
+    val categoryName: String?,
+)
+
+data class SakutaUiState(
+    val isLoading: Boolean = true,
+    val loadError: String? = null,
+    val actionError: String? = null,
+    val actionMessage: String? = null,
+    val snapshot: LedgerSnapshot? = null,
+    val selectedTab: SakutaTab = SakutaTab.HOME,
+    val homeDate: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
+    val homeAccountFilterId: String? = null,
+    val historyFilter: HistoryFilter = HistoryFilter(),
+    /** When archiving the primary account, prompts the user to pick a new primary account. */
+    val promptPrimaryAfterArchive: Boolean = false,
+) {
+    val activeAccounts: List<Account>
+        get() = snapshot?.accounts?.filter { !it.archived }.orEmpty()
+
+    val needsOnboarding: Boolean
+        get() = snapshot != null && activeAccounts.isEmpty()
+
+    val settings: AppSettings
+        get() = snapshot?.settings ?: AppSettings.DEFAULT
+}
+
+class SakutaViewModel(
+    private val repository: LedgerRepository,
+    private val todayProvider: () -> LocalDate = { LocalDate.now(LedgerConstants.BISHKEK_ZONE) },
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(SakutaUiState(homeDate = todayProvider()))
+    val uiState: StateFlow<SakutaUiState> = _uiState.asStateFlow()
+
+    init {
+        observeSnapshot()
+    }
+
+    private fun observeSnapshot() {
+        viewModelScope.launch {
+            repository.observeLedgerSnapshot()
+                .catch { e ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            loadError = e.message ?: "Ошибка чтения базы данных",
+                        )
+                    }
+                }
+                .collect { snap ->
+                    _uiState.update { current ->
+                        // If the currently filtered account was archived/deleted, fall back to All.
+                        val validFilter = current.homeAccountFilterId?.takeIf { id ->
+                            snap.accounts.any { it.id == id && !it.archived }
+                        }
+                        current.copy(
+                            isLoading = false,
+                            loadError = null,
+                            snapshot = snap,
+                            homeAccountFilterId = validFilter,
+                        )
+                    }
+                }
+        }
+    }
+
+    fun retryLoad() {
+        _uiState.update { it.copy(isLoading = true, loadError = null) }
+        observeSnapshot()
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(actionError = null, actionMessage = null) }
+    }
+
+    fun dismissPrimaryPrompt() {
+        _uiState.update { it.copy(promptPrimaryAfterArchive = false) }
+    }
+
+    fun selectTab(tab: SakutaTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun setHomeAccountFilter(accountId: String?) {
+        _uiState.update { it.copy(homeAccountFilterId = accountId) }
+    }
+
+    fun setHomeDate(date: LocalDate) {
+        _uiState.update { it.copy(homeDate = date) }
+    }
+
+    fun refreshToday() {
+        val nowDate = todayProvider()
+        _uiState.update { current ->
+            if (current.homeDate < nowDate) current.copy(homeDate = nowDate) else current
+        }
+    }
+
+    fun updateHistoryFilter(transform: (HistoryFilter) -> HistoryFilter) {
+        _uiState.update { it.copy(historyFilter = transform(it.historyFilter)) }
+    }
+
+    fun resetHistoryFilter() {
+        _uiState.update { it.copy(historyFilter = HistoryFilter()) }
+    }
+
+    /**
+     * Opens «История» pre-filtered to match a clicked summary total from «Главная».
+     */
+    fun openHistoryFromSummary(
+        kinds: Set<OperationKind> = emptySet(),
+        categoryFilter: CategoryFilter = CategoryFilter.All,
+    ) {
+        val state = _uiState.value
+        val ym = YearMonth.from(state.homeDate)
+        _uiState.update {
+            it.copy(
+                selectedTab = SakutaTab.HISTORY,
+                historyFilter = HistoryFilter(
+                    accountId = state.homeAccountFilterId,
+                    kinds = kinds,
+                    categoryFilter = categoryFilter,
+                    periodStart = ym.atDay(1),
+                    periodEnd = ym.atEndOfMonth(),
+                ),
+            )
+        }
+    }
+
+    fun createAccount(
+        name: String,
+        kind: AccountKind,
+        openingRaw: String,
+        openingOn: LocalDate,
+        makePrimary: Boolean = false,
+    ) {
+        val snap = _uiState.value.snapshot ?: return
+        val openingMinor = if (openingRaw.isBlank()) {
+            0L
+        } else {
+            when (val parsed = MoneyParser.parseTyiyn(openingRaw, allowZero = true)) {
+                is AmountParseResult.Valid -> parsed.minorUnits
+                is AmountParseResult.Invalid -> {
+                    _uiState.update { it.copy(actionError = "Некорректный начальный остаток") }
+                    return
+                }
+            }
+        }
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) {
+            _uiState.update { it.copy(actionError = "Введите название счёта") }
+            return
+        }
+        val accountId = "acc_${UUID.randomUUID()}"
+        val shouldBePrimary = makePrimary || snap.accounts.none { !it.archived }
+        viewModelScope.launch {
+            runCatching {
+                repository.createAccount(
+                    commandId = "create_acc_$accountId",
+                    account = Account(
+                        id = accountId,
+                        name = trimmed,
+                        kind = kind,
+                        openingMinor = openingMinor,
+                        openingOn = openingOn,
+                        sortOrder = snap.accounts.size,
+                        isPrimary = shouldBePrimary,
+                    ),
+                    expectedGeneration = snap.dataset.generation,
+                )
+                if (shouldBePrimary) {
+                    repository.setPrimaryAccount(
+                        commandId = "primary_acc_$accountId",
+                        accountId = accountId,
+                        expectedGeneration = snap.dataset.generation,
+                    )
+                }
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, actionMessage = "Счёт «$trimmed» создан") }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Не удалось создать счёт") }
+            }
+        }
+    }
+
+    fun renameAccount(accountId: String, newName: String) {
+        val gen = _uiState.value.snapshot?.dataset?.generation ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.renameAccount(
+                    commandId = "rename_acc_${UUID.randomUUID()}",
+                    accountId = accountId,
+                    newName = newName,
+                    expectedGeneration = gen,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, actionMessage = "Счёт переименован") }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка переименования") }
+            }
+        }
+    }
+
+    fun toggleAccountHidden(accountId: String, hidden: Boolean) {
+        val gen = _uiState.value.snapshot?.dataset?.generation ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.updateAccountDisplay(
+                    commandId = "hide_acc_${UUID.randomUUID()}",
+                    accountId = accountId,
+                    hiddenOnHome = hidden,
+                    expectedGeneration = gen,
+                )
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка обновления видимости") }
+            }
+        }
+    }
+
+    fun setPrimaryAccount(accountId: String?) {
+        val gen = _uiState.value.snapshot?.dataset?.generation ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.setPrimaryAccount(
+                    commandId = "set_primary_${UUID.randomUUID()}",
+                    accountId = accountId,
+                    expectedGeneration = gen,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, promptPrimaryAfterArchive = false) }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка выбора основного счёта") }
+            }
+        }
+    }
+
+    fun archiveOrDeleteAccount(accountId: String) {
+        val snap = _uiState.value.snapshot ?: return
+        val wasPrimary = snap.settings.primaryAccountId == accountId ||
+            snap.accounts.any { it.id == accountId && it.isPrimary }
+        val otherActiveExists = snap.accounts.any { !it.archived && it.id != accountId }
+        viewModelScope.launch {
+            runCatching {
+                repository.archiveOrDeleteAccount(
+                    commandId = "arch_acc_${UUID.randomUUID()}",
+                    accountId = accountId,
+                    expectedGeneration = snap.dataset.generation,
+                )
+            }.onSuccess { outcome ->
+                val msg = if (outcome.resultId.startsWith("archived:")) "Счёт отправлен в архив" else "Счёт удалён"
+                _uiState.update {
+                    it.copy(
+                        actionError = null,
+                        actionMessage = msg,
+                        promptPrimaryAfterArchive = wasPrimary && otherActiveExists,
+                    )
+                }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка архивации счёта") }
+            }
+        }
+    }
+
+    fun createCategory(name: String, kind: CategoryKind) {
+        val snap = _uiState.value.snapshot ?: return
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) {
+            _uiState.update { it.copy(actionError = "Введите название категории") }
+            return
+        }
+        val catId = "cat_${UUID.randomUUID()}"
+        viewModelScope.launch {
+            runCatching {
+                repository.createCategory(
+                    commandId = "create_cat_$catId",
+                    category = Category(
+                        id = catId,
+                        name = trimmed,
+                        kind = kind,
+                        sortOrder = snap.categories.size,
+                    ),
+                    expectedGeneration = snap.dataset.generation,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, actionMessage = "Категория «$trimmed» создана") }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка создания категории") }
+            }
+        }
+    }
+
+    fun renameCategory(categoryId: String, newName: String) {
+        val gen = _uiState.value.snapshot?.dataset?.generation ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.renameCategory(
+                    commandId = "rename_cat_${UUID.randomUUID()}",
+                    categoryId = categoryId,
+                    newName = newName,
+                    expectedGeneration = gen,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, actionMessage = "Категория переименована") }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка переименования категории") }
+            }
+        }
+    }
+
+    fun archiveOrDeleteCategory(categoryId: String) {
+        val gen = _uiState.value.snapshot?.dataset?.generation ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.archiveOrDeleteCategory(
+                    commandId = "arch_cat_${UUID.randomUUID()}",
+                    categoryId = categoryId,
+                    expectedGeneration = gen,
+                )
+            }.onSuccess { outcome ->
+                val msg = if (outcome.resultId.startsWith("archived:")) "Категория в архиве" else "Категория удалена"
+                _uiState.update { it.copy(actionError = null, actionMessage = msg) }
+            }.onFailure { e ->
+                _uiState.update { it.copy(actionError = e.message ?: "Ошибка удаления категории") }
+            }
+        }
+    }
+
+    fun createRefund(
+        originalPurchaseId: String,
+        amountRaw: String,
+        occurredOn: LocalDate,
+        note: String,
+        expectedGeneration: Long? = null,
+        expectedOriginalVersion: Long? = null,
+    ) {
+        val snap = _uiState.value.snapshot ?: return
+        val amountMinor = when (val parsed = MoneyParser.parseTyiyn(amountRaw)) {
+            is AmountParseResult.Valid -> parsed.minorUnits
+            is AmountParseResult.Invalid -> {
+                _uiState.update { it.copy(actionError = "Некорректная сумма возврата") }
+                return
+            }
+        }
+        val refundId = "op_ref_${UUID.randomUUID()}"
+        val originalPosting = snap.postings.firstOrNull { it.operationId == originalPurchaseId }
+        val accKind = snap.accounts.firstOrNull { it.id == originalPosting?.accountId }?.kind
+        val isMbank = accKind == AccountKind.MBANK
+        val targetGeneration = expectedGeneration ?: snap.dataset.generation
+        viewModelScope.launch {
+            runCatching {
+                repository.recordRefund(
+                    commandId = "cmd_ref_$refundId",
+                    refundOperationId = refundId,
+                    originalPurchaseId = originalPurchaseId,
+                    amountMinor = amountMinor,
+                    occurredOn = occurredOn,
+                    note = note.trim(),
+                    postedOn = if (isMbank) null else occurredOn,
+                    status = if (isMbank) PostingStatus.PENDING else PostingStatus.POSTED,
+                    expectedGeneration = targetGeneration,
+                    expectedOriginalVersion = expectedOriginalVersion,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(actionError = null, actionMessage = "Возврат добавлен") }
+            }.onFailure { e ->
+                val msg = if (e is LedgerDomainException) e.message else "Не удалось добавить возврат"
+                _uiState.update { it.copy(actionError = msg) }
+            }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            runCatching { repository.updateViewSettings(themeMode = mode) }
+                .onFailure { e -> _uiState.update { it.copy(actionError = e.message ?: "Ошибка сохранения темы") } }
+        }
+    }
+
+    fun setRecentLimit(limit: Int) {
+        viewModelScope.launch {
+            runCatching { repository.updateViewSettings(recentLimit = limit) }
+                .onFailure { e -> _uiState.update { it.copy(actionError = e.message ?: "Ошибка сохранения настроек") } }
+        }
+    }
+
+    fun moveHomeSection(section: HomeSection, direction: Int) {
+        val current = _uiState.value.settings.homeSectionOrder.toMutableList()
+        val idx = current.indexOf(section)
+        val target = idx + direction
+        if (idx < 0 || target !in current.indices) return
+        val item = current.removeAt(idx)
+        current.add(target, item)
+        viewModelScope.launch {
+            runCatching { repository.updateViewSettings(homeSectionOrder = current) }
+                .onFailure { e -> _uiState.update { it.copy(actionError = e.message ?: "Ошибка сохранения порядка") } }
+        }
+    }
+
+    fun resetHomeView() {
+        viewModelScope.launch {
+            runCatching { repository.resetHomeViewSettings() }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            homeAccountFilterId = null,
+                            actionMessage = "Вид «Главной» сброшен (журнал не изменён)",
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _uiState.update { it.copy(actionError = e.message ?: "Ошибка сброса вида") }
+                }
+        }
+    }
+
+    companion object {
+        fun computeHomeSummary(state: SakutaUiState): HomeUiSummary? {
+            val snap = state.snapshot ?: return null
+            val activeAccounts = snap.accounts.filter { !it.archived }
+            val accountsById = snap.accounts.associateBy { it.id }
+            val opsById = snap.operations.associateBy { it.id }
+            val categoriesById = snap.categories.associateBy { it.id }
+            val postingsByOp = snap.postings.groupBy { it.operationId }
+
+            val filterSet = state.homeAccountFilterId?.let { setOf(it) }
+            val targetAccounts = if (filterSet != null) {
+                activeAccounts.filter { it.id in filterSet }
+            } else {
+                activeAccounts
+            }
+
+            var hasIncomplete = false
+            var hiddenCount = 0
+            var hiddenBalance = 0L
+            val accountBalances = activeAccounts.map { acc ->
+                val bal = LedgerCalculator.accountBalanceThroughOrNull(
+                    account = acc,
+                    operationsById = opsById,
+                    postings = snap.postings,
+                    throughDate = state.homeDate,
+                    usePostedDate = false,
+                )
+                if (acc in targetAccounts && bal == null) {
+                    hasIncomplete = true
+                }
+                if (filterSet == null && acc.hiddenOnHome) {
+                    hiddenCount++
+                    if (bal != null) hiddenBalance = CheckedMoneyMath.addExact(hiddenBalance, bal)
+                }
+                val latestRec = snap.reconciliations.firstOrNull { it.accountId == acc.id }
+                AccountBalanceUi(acc, bal, latestRec)
+            }
+
+            // Hidden accounts STAY in the total when filter is "All" (AGENTS.md §5, T13).
+            val totalBalance = LedgerCalculator.totalBalanceThrough(
+                accounts = targetAccounts,
+                operationsById = opsById,
+                postings = snap.postings,
+                throughDate = state.homeDate,
+                usePostedDate = false,
+            )
+
+            val ym = YearMonth.from(state.homeDate)
+            val monthSummary = LedgerCalculator.periodSummary(
+                accountsById = accountsById,
+                operationsById = opsById,
+                postings = snap.postings,
+                fromDate = ym.atDay(1),
+                toDate = ym.atEndOfMonth(),
+                accountIdsFilter = filterSet,
+            )
+
+            val recentOps = snap.operations
+                .asSequence()
+                .filter { !it.cancelled }
+                .filter { op ->
+                    val opPostings = postingsByOp[op.id].orEmpty()
+                    filterSet == null || opPostings.any { it.accountId in filterSet }
+                }
+                .take(snap.settings.recentLimit)
+                .map { op ->
+                    toOperationRowUi(op, postingsByOp[op.id].orEmpty(), accountsById, categoriesById, opsById, state.homeAccountFilterId)
+                }
+                .toList()
+
+            val latestRec = if (filterSet != null) {
+                snap.reconciliations.firstOrNull { it.accountId in filterSet }
+            } else {
+                snap.reconciliations.firstOrNull()
+            }
+
+            return HomeUiSummary(
+                totalBalanceMinor = totalBalance,
+                hasIncompleteHistory = hasIncomplete,
+                hiddenAccountsCount = hiddenCount,
+                hiddenBalanceMinor = hiddenBalance,
+                monthSummary = monthSummary,
+                accountBalances = accountBalances,
+                recentOperations = recentOps,
+                latestReconciliation = latestRec,
+            )
+        }
+
+        fun computeHistoryRows(state: SakutaUiState): List<OperationRowUi> {
+            val snap = state.snapshot ?: return emptyList()
+            val filter = state.historyFilter
+            val accountsById = snap.accounts.associateBy { it.id }
+            val categoriesById = snap.categories.associateBy { it.id }
+            val opsById = snap.operations.associateBy { it.id }
+            val postingsByOp = snap.postings.groupBy { it.operationId }
+            val query = filter.searchQuery.trim().lowercase()
+
+            return snap.operations
+                .asSequence()
+                .filter { filter.includeCancelled || !it.cancelled }
+                .filter { op -> filter.kinds.isEmpty() || op.kind in filter.kinds }
+                .filter { op -> filter.periodStart == null || op.occurredOn >= filter.periodStart }
+                .filter { op -> filter.periodEnd == null || op.occurredOn <= filter.periodEnd }
+                .filter { op ->
+                    val effectiveCatId = effectiveCategoryId(op, opsById)
+                    when (val cf = filter.categoryFilter) {
+                        CategoryFilter.All -> true
+                        CategoryFilter.Uncategorized -> effectiveCatId == null
+                        is CategoryFilter.ById -> effectiveCatId == cf.categoryId
+                    }
+                }
+                .filter { op ->
+                    if (filter.accountId == null) return@filter true
+                    postingsByOp[op.id].orEmpty().any { it.accountId == filter.accountId }
+                }
+                .map { op ->
+                    toOperationRowUi(op, postingsByOp[op.id].orEmpty(), accountsById, categoriesById, opsById, filter.accountId)
+                }
+                .filter { row ->
+                    if (query.isEmpty()) return@filter true
+                    row.operation.note.lowercase().contains(query) ||
+                        (row.categoryName?.lowercase()?.contains(query) == true) ||
+                        row.accountLabel.lowercase().contains(query)
+                }
+                .toList()
+        }
+
+        private fun effectiveCategoryId(op: Operation, opsById: Map<String, Operation>): String? =
+            if (op.kind == OperationKind.REFUND && op.originalId != null && opsById.containsKey(op.originalId)) {
+                opsById.getValue(op.originalId).categoryId
+            } else {
+                op.categoryId
+            }
+
+        private fun toOperationRowUi(
+            op: Operation,
+            postings: List<Posting>,
+            accountsById: Map<String, Account>,
+            categoriesById: Map<String, Category>,
+            opsById: Map<String, Operation>,
+            scopedAccountId: String?,
+        ): OperationRowUi {
+            val categoryName = effectiveCategoryId(op, opsById)?.let { categoriesById[it]?.name }
+            val accountLabel = when (op.kind) {
+                OperationKind.TRANSFER -> {
+                    val outAcc = postings.firstOrNull { it.signedMinor < 0L }?.let { accountsById[it.accountId]?.name }
+                    val inAcc = postings.firstOrNull { it.signedMinor > 0L }?.let { accountsById[it.accountId]?.name }
+                    "${outAcc ?: "?"} → ${inAcc ?: "?"}"
+                }
+                else -> postings.firstOrNull()?.let { accountsById[it.accountId]?.name } ?: "—"
+            }
+            val (primaryAmount, isNeutralTransfer) = when (op.kind) {
+                OperationKind.TRANSFER -> {
+                    if (scopedAccountId != null) {
+                        (postings.firstOrNull { it.accountId == scopedAccountId }?.signedMinor ?: 0L) to false
+                    } else {
+                        (postings.firstOrNull { it.signedMinor > 0L }?.signedMinor ?: 0L) to true
+                    }
+                }
+                else -> (postings.firstOrNull()?.signedMinor ?: 0L) to false
+            }
+            return OperationRowUi(
+                operation = op,
+                postings = postings,
+                primaryAmountMinor = primaryAmount,
+                isNeutralTransfer = isNeutralTransfer,
+                accountLabel = accountLabel,
+                categoryName = categoryName,
+            )
+        }
+
+        fun factory(repository: LedgerRepository): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    SakutaViewModel(repository) as T
+            }
+    }
+}
