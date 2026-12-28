@@ -2,6 +2,7 @@ package com.the1shenov.sakuta.ui
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -14,17 +15,20 @@ import com.the1shenov.sakuta.backup.FullLedgerBackupService
 import com.the1shenov.sakuta.backup.RestorePreview
 import com.the1shenov.sakuta.backup.RestoreResult
 import com.the1shenov.sakuta.backup.SafetyBackupFailedException
+import com.the1shenov.sakuta.backup.SafetyBackupInfo
 import com.the1shenov.sakuta.domain.GenerationMismatchException
 import com.the1shenov.sakuta.domain.StaleRevisionException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Arrays
@@ -37,6 +41,7 @@ enum class BackupMode {
 
 enum class BackupOperationKind {
     EXPORT,
+    EXPORT_SAFETY_BACKUP,
     PREVIEW_RESTORE,
     CONFIRM_RESTORE,
 }
@@ -50,6 +55,7 @@ data class BackupUiState(
     val exportValidationError: String? = null,
     val lastExportResult: BackupExportResult? = null,
     val selectedRestoreUri: Uri? = null,
+    val selectedSafetyFile: File? = null,
     val selectedRestoreFileName: String? = null,
     val restorePassword: String = "",
     val restorePasswordVisible: Boolean = false,
@@ -57,28 +63,37 @@ data class BackupUiState(
     val restorePreview: RestorePreview? = null,
     val restorePreviewStale: Boolean = false,
     val lastRestoreResult: RestoreResult? = null,
+    val latestSafetyBackup: SafetyBackupInfo? = null,
     val activeOperation: BackupOperationKind? = null,
     val progress: BackupProgress? = null,
     val errorMessage: String? = null,
     val statusMessage: String? = null,
 ) {
     val isBusy: Boolean get() = activeOperation != null
+    val hasSelectedRestoreSource: Boolean get() = selectedRestoreUri != null || selectedSafetyFile != null
+    val canCancelActiveOperation: Boolean get() = !isBusy || (progress?.phase?.isCancellable ?: true)
 }
 
 /**
- * Coordinates S4.1 encrypted export & two-phase restore flows over Android SAF streams.
+ * Coordinates S4.1 encrypted export, two-phase restore, and persistent safety backup rollback over
+ * Android SAF streams.
  *
  * Security guarantees:
  * - Passwords are NEVER persisted, NEVER logged, and cleared from both `CharArray` and UI state
  *   immediately on completion, failure, cancellation, or leaving the screen.
+ * - Between preview and `confirmRestore`, the restore password is kept solely in a private
+ *   in-memory `CharArray` (never in Compose state or SavedStateHandle) to encrypt the persistent
+ *   safety backup and is wiped immediately after `confirmRestore`, cancellation, or screen close.
  * - Heavy I/O and cryptography run off the main thread (`Dispatchers.IO`) with cooperative
- *   cancellation.
+ *   cancellation; once `APPLYING_RESTORE` begins, cancellation is blocked so the atomic Room
+ *   transaction completes cleanly.
  */
 class BackupViewModel(
     private val backupService: FullLedgerBackupService,
     private val openOutputStream: (Uri) -> OutputStream?,
     private val openInputStream: (Uri) -> InputStream?,
     private val resolveDisplayName: (Uri) -> String?,
+    private val deleteDocument: (Uri) -> Unit = {},
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(BackupUiState())
@@ -87,10 +102,33 @@ class BackupViewModel(
     private var activeJob: Job? = null
     private val cancelRequested = AtomicBoolean(false)
 
+    /**
+     * Private in-memory password copy retained only between a successful `prepareRestorePreview`
+     * and `confirmRestore` so the persistent safety backup is encrypted with the same password.
+     */
+    private var pendingRestorePassword: CharArray? = null
+
+    init {
+        refreshSafetyBackupInfo()
+    }
+
     fun defaultExportFileName(): String = backupService.defaultBackupFileName()
+
+    fun defaultSafetyExportFileName(): String =
+        backupService.defaultBackupFileName().replace("sakuta-backup-", "sakuta-safety-backup-")
+
+    fun refreshSafetyBackupInfo() {
+        viewModelScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
+            }
+            _state.update { it.copy(latestSafetyBackup = info) }
+        }
+    }
 
     fun setMode(mode: BackupMode) {
         if (_state.value.isBusy) return
+        clearPendingRestorePassword()
         _state.update {
             it.copy(
                 mode = mode,
@@ -102,6 +140,8 @@ class BackupViewModel(
                 restorePassword = "",
                 restorePasswordVisible = false,
                 restoreValidationError = null,
+                restorePreview = null,
+                restorePreviewStale = false,
                 errorMessage = null,
                 statusMessage = null,
             )
@@ -200,6 +240,9 @@ class BackupViewModel(
                     )
                 }
             } catch (_: CancellationException) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }
+                }
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -209,6 +252,9 @@ class BackupViewModel(
                     )
                 }
             } catch (t: Throwable) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }
+                }
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -225,14 +271,124 @@ class BackupViewModel(
         }
     }
 
+    fun exportSafetyBackup(destinationUri: Uri) {
+        if (_state.value.isBusy) return
+        cancelRequested.set(false)
+        _state.update {
+            it.copy(
+                activeOperation = BackupOperationKind.EXPORT_SAFETY_BACKUP,
+                progress = null,
+                errorMessage = null,
+                statusMessage = null,
+            )
+        }
+
+        activeJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = openOutputStream(destinationUri)
+                        ?: throw IllegalStateException("Не удалось открыть выбранный файл для записи.")
+                    out.use { stream ->
+                        backupService.exportSafetyBackupToStream(
+                            outputStream = stream,
+                            isCancelled = { cancelRequested.get() },
+                        )
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        activeOperation = null,
+                        progress = null,
+                        statusMessage = "Страховочная копия сохранена в выбранную папку.",
+                        errorMessage = null,
+                    )
+                }
+            } catch (_: CancellationException) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }
+                }
+                _state.update {
+                    it.copy(
+                        activeOperation = null,
+                        progress = null,
+                        statusMessage = "Сохранение страховочной копии отменено.",
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }
+                }
+                _state.update {
+                    it.copy(
+                        activeOperation = null,
+                        progress = null,
+                        errorMessage = mapError(t),
+                        statusMessage = null,
+                    )
+                }
+            } finally {
+                activeJob = null
+            }
+        }
+    }
+
+    fun deleteLatestSafetyBackup() {
+        if (_state.value.isBusy) return
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                runCatching { backupService.deleteLatestSafetyBackup() }.getOrDefault(false)
+            }
+            val latest = withContext(Dispatchers.IO) {
+                runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
+            }
+            _state.update {
+                val clearedSafetySelection = it.selectedSafetyFile != null && latest == null
+                it.copy(
+                    latestSafetyBackup = latest,
+                    selectedSafetyFile = if (clearedSafetySelection) null else it.selectedSafetyFile,
+                    selectedRestoreFileName = if (clearedSafetySelection) null else it.selectedRestoreFileName,
+                    restorePreview = if (clearedSafetySelection) null else it.restorePreview,
+                    statusMessage = if (deleted) "Страховочная копия удалена." else it.statusMessage,
+                    errorMessage = null,
+                )
+            }
+        }
+    }
+
+    fun selectSafetyBackupForRestore() {
+        val current = _state.value
+        if (current.isBusy) return
+        val safety = current.latestSafetyBackup ?: return
+        clearPendingRestorePassword()
+        _state.update {
+            it.copy(
+                mode = BackupMode.RESTORE,
+                selectedRestoreUri = null,
+                selectedSafetyFile = safety.file,
+                selectedRestoreFileName = "Страховочная копия (откат)",
+                restorePassword = "",
+                restorePasswordVisible = false,
+                restoreValidationError = null,
+                restorePreview = null,
+                restorePreviewStale = false,
+                lastRestoreResult = null,
+                errorMessage = null,
+                statusMessage = null,
+            )
+        }
+    }
+
     fun onRestoreFileSelected(uri: Uri) {
         if (_state.value.isBusy) return
+        clearPendingRestorePassword()
         val displayName = runCatching { resolveDisplayName(uri) }.getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?: "Выбранный файл копии"
         _state.update {
             it.copy(
                 selectedRestoreUri = uri,
+                selectedSafetyFile = null,
                 selectedRestoreFileName = displayName,
                 restorePassword = "",
                 restorePasswordVisible = false,
@@ -265,7 +421,8 @@ class BackupViewModel(
         val current = _state.value
         if (current.isBusy) return
         val uri = current.selectedRestoreUri
-        if (uri == null) {
+        val safetyFile = current.selectedSafetyFile
+        if (uri == null && safetyFile == null) {
             _state.update { it.copy(restoreValidationError = "Сначала выберите файл резервной копии (.sktb).") }
             return
         }
@@ -275,6 +432,7 @@ class BackupViewModel(
         }
 
         val passwordChars = current.restorePassword.toCharArray()
+        clearPendingRestorePassword()
         cancelRequested.set(false)
         _state.update {
             it.copy(
@@ -292,17 +450,27 @@ class BackupViewModel(
         activeJob = viewModelScope.launch {
             try {
                 val preview = withContext(Dispatchers.IO) {
-                    val input = openInputStream(uri)
-                        ?: throw IllegalStateException("Не удалось открыть выбранный файл для чтения.")
-                    input.use { stream ->
+                    if (safetyFile != null) {
                         backupService.prepareRestorePreview(
-                            inputStream = stream,
+                            sourceFile = safetyFile,
                             password = passwordChars,
                             onProgress = { p -> _state.update { it.copy(progress = p) } },
                             isCancelled = { cancelRequested.get() },
                         )
+                    } else {
+                        val input = openInputStream(uri!!)
+                            ?: throw IllegalStateException("Не удалось открыть выбранный файл для чтения.")
+                        input.use { stream ->
+                            backupService.prepareRestorePreview(
+                                inputStream = stream,
+                                password = passwordChars,
+                                onProgress = { p -> _state.update { it.copy(progress = p) } },
+                                isCancelled = { cancelRequested.get() },
+                            )
+                        }
                     }
                 }
+                pendingRestorePassword = passwordChars.copyOf()
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -314,6 +482,7 @@ class BackupViewModel(
                     )
                 }
             } catch (_: CancellationException) {
+                clearPendingRestorePassword()
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -323,6 +492,7 @@ class BackupViewModel(
                     )
                 }
             } catch (t: Throwable) {
+                clearPendingRestorePassword()
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -344,6 +514,17 @@ class BackupViewModel(
         val current = _state.value
         if (current.isBusy) return
         val preview = current.restorePreview ?: return
+        val safetyPassword = pendingRestorePassword?.copyOf()
+        if (safetyPassword == null || safetyPassword.isEmpty()) {
+            _state.update {
+                it.copy(
+                    restorePreview = null,
+                    restorePreviewStale = true,
+                    errorMessage = "Сессия предпросмотра завершена. Введите пароль и повторите предпросмотр.",
+                )
+            }
+            return
+        }
 
         cancelRequested.set(false)
         _state.update {
@@ -359,9 +540,14 @@ class BackupViewModel(
             try {
                 val result = backupService.confirmRestore(
                     preview = preview,
+                    safetyBackupPassword = safetyPassword,
                     onProgress = { p -> _state.update { it.copy(progress = p) } },
                     isCancelled = { cancelRequested.get() },
                 )
+                clearPendingRestorePassword()
+                val latestSafety = result.safetyBackup ?: withContext(Dispatchers.IO) {
+                    runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
+                }
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -369,9 +555,11 @@ class BackupViewModel(
                         restorePreview = null,
                         restorePreviewStale = false,
                         selectedRestoreUri = null,
+                        selectedSafetyFile = null,
                         selectedRestoreFileName = null,
                         lastRestoreResult = result,
-                        statusMessage = "Данные успешно восстановлены.",
+                        latestSafetyBackup = latestSafety,
+                        statusMessage = "Данные успешно восстановлены. Страховочная копия прежних данных сохранена.",
                         errorMessage = null,
                     )
                 }
@@ -385,6 +573,7 @@ class BackupViewModel(
                     )
                 }
             } catch (t: GenerationMismatchException) {
+                clearPendingRestorePassword()
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -396,6 +585,7 @@ class BackupViewModel(
                     )
                 }
             } catch (t: StaleRevisionException) {
+                clearPendingRestorePassword()
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -416,6 +606,7 @@ class BackupViewModel(
                     )
                 }
             } finally {
+                Arrays.fill(safetyPassword, '\u0000')
                 clearPasswordsInState()
                 activeJob = null
             }
@@ -423,6 +614,10 @@ class BackupViewModel(
     }
 
     fun cancelActiveOperation() {
+        val current = _state.value
+        if (current.isBusy && !current.canCancelActiveOperation) {
+            return
+        }
         cancelRequested.set(true)
         activeJob?.cancel()
         clearPasswordsInState()
@@ -430,6 +625,7 @@ class BackupViewModel(
 
     fun clearPreview() {
         if (_state.value.isBusy) return
+        clearPendingRestorePassword()
         _state.update {
             it.copy(
                 restorePreview = null,
@@ -441,7 +637,11 @@ class BackupViewModel(
     }
 
     fun onScreenClosed() {
+        if (_state.value.isBusy && !_state.value.canCancelActiveOperation) {
+            return
+        }
         cancelActiveOperation()
+        clearPendingRestorePassword()
         _state.update {
             it.copy(
                 exportPassword = "",
@@ -452,6 +652,7 @@ class BackupViewModel(
                 restorePassword = "",
                 restorePasswordVisible = false,
                 restoreValidationError = null,
+                restorePreview = null,
                 errorMessage = null,
                 statusMessage = null,
             )
@@ -459,8 +660,14 @@ class BackupViewModel(
     }
 
     override fun onCleared() {
+        clearPendingRestorePassword()
         cancelActiveOperation()
         super.onCleared()
+    }
+
+    private fun clearPendingRestorePassword() {
+        pendingRestorePassword?.let { Arrays.fill(it, '\u0000') }
+        pendingRestorePassword = null
     }
 
     private fun clearPasswordsInState() {
@@ -507,6 +714,9 @@ class BackupViewModel(
                     openOutputStream = { uri -> contentResolver.openOutputStream(uri, "w") },
                     openInputStream = { uri -> contentResolver.openInputStream(uri) },
                     resolveDisplayName = { uri -> queryDisplayName(contentResolver, uri) },
+                    deleteDocument = { uri ->
+                        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                    },
                 ) as T
             }
         }

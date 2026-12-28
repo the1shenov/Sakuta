@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import com.the1shenov.sakuta.backup.BackupProgress
 import com.the1shenov.sakuta.backup.BackupProgressPhase
 import com.the1shenov.sakuta.backup.RestorePreview
+import com.the1shenov.sakuta.backup.SafetyBackupInfo
 import com.the1shenov.sakuta.domain.LedgerConstants
 import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.ui.design.GlassIntensity
@@ -88,9 +89,13 @@ fun BackupRestoreScreen(
     onConfirmRestore: () -> Unit,
     onClearPreview: () -> Unit,
     onCancelOperation: () -> Unit,
+    onSelectSafetyBackupForRestore: () -> Unit = {},
+    onRequestExportSafetyBackup: () -> Unit = {},
+    onDeleteSafetyBackup: () -> Unit = {},
 ) {
     val palette = LocalSakutaPalette.current
     var showConfirmReplaceDialog by remember { mutableStateOf(false) }
+    var showConfirmDeleteSafetyDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = palette.background,
@@ -108,13 +113,13 @@ fun BackupRestoreScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .pressScaleClickable { onClose() },
+                        .pressScaleClickable(enabled = state.canCancelActiveOperation) { onClose() },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = SakutaIcons.BackArrow,
                         contentDescription = "Назад",
-                        tint = palette.primaryText,
+                        tint = if (state.canCancelActiveOperation) palette.primaryText else palette.tertiaryText,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -153,6 +158,7 @@ fun BackupRestoreScreen(
                     BackupProgressCard(
                         operation = state.activeOperation,
                         progress = state.progress,
+                        canCancel = state.canCancelActiveOperation,
                         onCancel = onCancelOperation,
                     )
                 }
@@ -206,6 +212,20 @@ fun BackupRestoreScreen(
                 }
             }
 
+            // Persistent safety backup rollback card (available after any restore)
+            state.latestSafetyBackup?.let { safety ->
+                item(key = "safety_backup_card") {
+                    SafetyBackupCard(
+                        safety = safety,
+                        hideBalances = hideBalances,
+                        isBusy = state.isBusy,
+                        onRollback = onSelectSafetyBackupForRestore,
+                        onExport = onRequestExportSafetyBackup,
+                        onRequestDelete = { showConfirmDeleteSafetyDialog = true },
+                    )
+                }
+            }
+
             item(key = "bottom_spacer") {
                 Spacer(modifier = Modifier.height(24.dp))
             }
@@ -222,7 +242,7 @@ fun BackupRestoreScreen(
             text = {
                 Text(
                     "Текущие счета, операции, выписки, сверки и настройки будут полностью заменены данными из резервной копии. " +
-                        "Текущие черновики будут удалены. Перед заменой Sakuta создаст внутреннюю страховочную копию.",
+                        "Текущие черновики будут удалены. Перед заменой Sakuta сохранит страховочную копию прежних данных с тем же паролем для возможного отката.",
                 )
             },
             confirmButton = {
@@ -241,6 +261,38 @@ fun BackupRestoreScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showConfirmReplaceDialog = false }) {
+                    Text("Отмена", color = palette.primaryText)
+                }
+            },
+        )
+    }
+
+    if (showConfirmDeleteSafetyDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmDeleteSafetyDialog = false },
+            containerColor = palette.surface,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.secondaryText,
+            title = { Text("Удалить страховочную копию?") },
+            text = {
+                Text("После удаления откат к прежнему состоянию из внутренней страховочной копии станет недоступен. Текущая база данных не изменится.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmDeleteSafetyDialog = false
+                        onDeleteSafetyBackup()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primaryAccent,
+                        contentColor = palette.onPrimaryAccent,
+                    ),
+                ) {
+                    Text("Удалить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmDeleteSafetyDialog = false }) {
                     Text("Отмена", color = palette.primaryText)
                 }
             },
@@ -490,7 +542,7 @@ private fun RestoreSection(
                     )
                 }
 
-                if (state.selectedRestoreUri != null && state.restorePreview == null) {
+                if (state.hasSelectedRestoreSource && state.restorePreview == null) {
                     PasswordInputField(
                         value = state.restorePassword,
                         onValueChange = onPasswordChange,
@@ -566,6 +618,115 @@ private fun RestoreSection(
                         style = MaterialTheme.typography.bodyMedium.tabular(),
                         color = palette.secondaryText,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafetyBackupCard(
+    safety: SafetyBackupInfo,
+    hideBalances: Boolean,
+    isBusy: Boolean,
+    onRollback: () -> Unit,
+    onExport: () -> Unit,
+    onRequestDelete: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    val balanceText = if (hideBalances) {
+        SakutaFormatters.MASKED_AMOUNT
+    } else {
+        MoneyParser.formatKgs(safety.totals.activeAccountsBalanceMinor)
+    }
+    val balanceDesc = if (hideBalances) "сумма скрыта" else balanceText
+
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = SakutaRadii.card,
+        intensity = GlassIntensity.SUBTLE,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.secondarySurface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = SakutaIcons.Shield,
+                        contentDescription = null,
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Последняя страховочная копия",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.primaryText,
+                    )
+                    Text(
+                        text = "Создана перед заменой: ${formatEpochBishkek(safety.createdAtEpochMs)}",
+                        style = MaterialTheme.typography.bodyMedium.tabular(),
+                        color = palette.secondaryText,
+                    )
+                }
+            }
+
+            Text(
+                text = "Счетов: ${safety.counts.accounts} · Операций: ${safety.counts.operations} · Остаток: $balanceText",
+                style = MaterialTheme.typography.bodyMedium.tabular(),
+                color = palette.secondaryText,
+                modifier = Modifier.semantics {
+                    contentDescription = "Счетов ${safety.counts.accounts}, операций ${safety.counts.operations}, остаток $balanceDesc"
+                },
+            )
+            Text(
+                text = "Защищена тем же паролем, что использовался при восстановлении. Можно откатиться или сохранить копию на устройство.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.tertiaryText,
+            )
+
+            OutlinedButton(
+                onClick = onRollback,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+            ) {
+                Text("Откатиться к страховочной копии", color = palette.primaryText)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onExport,
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("Сохранить .sktb", color = palette.primaryText, maxLines = 1)
+                }
+                TextButton(
+                    onClick = onRequestDelete,
+                    enabled = !isBusy,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Удалить", color = palette.secondaryText)
                 }
             }
         }
@@ -813,11 +974,13 @@ private fun PasswordInputField(
 private fun BackupProgressCard(
     operation: BackupOperationKind?,
     progress: BackupProgress?,
+    canCancel: Boolean,
     onCancel: () -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
     val title = when (operation) {
         BackupOperationKind.EXPORT -> "Создание резервной копии"
+        BackupOperationKind.EXPORT_SAFETY_BACKUP -> "Сохранение страховочной копии"
         BackupOperationKind.PREVIEW_RESTORE -> "Проверка резервной копии"
         BackupOperationKind.CONFIRM_RESTORE -> "Восстановление данных"
         null -> "Выполняется операция"
@@ -854,14 +1017,22 @@ private fun BackupProgressCard(
                 )
             }
 
-            OutlinedButton(
-                onClick = onCancel,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-            ) {
-                Text("Отменить", color = palette.primaryText)
+            if (canCancel) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("Отменить", color = palette.primaryText)
+                }
+            } else {
+                Text(
+                    text = "Выполняется атомарная запись — дождитесь завершения.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.tertiaryText,
+                )
             }
         }
     }

@@ -407,7 +407,7 @@ class S41FullBackupRestoreTest {
             assertEquals(3, preview.diff.backup.accountsCount)
             assertTrue(preview.diff.differences.isNotEmpty())
 
-            val restoreResult = cleanService.confirmRestore(preview, limits = fastLimits)
+            val restoreResult = cleanService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
             assertEquals(2L, restoreResult.newGeneration)
             assertEquals(1L, restoreResult.newRevision)
 
@@ -443,7 +443,7 @@ class S41FullBackupRestoreTest {
             assertEquals(1L, preview2.capturedRevision)
             assertTrue("Identical state should report no differences", preview2.diff.differences.isEmpty())
 
-            val restoreResult2 = cleanService.confirmRestore(preview2, limits = fastLimits)
+            val restoreResult2 = cleanService.confirmRestore(preview2, safetyBackupPassword = password, limits = fastLimits)
             assertEquals(3L, restoreResult2.newGeneration)
             assertEquals(1L, restoreResult2.newRevision)
             assertEquals(srcState, captureFullState(cleanDb))
@@ -506,7 +506,7 @@ class S41FullBackupRestoreTest {
             assertEquals(7L, preview.capturedGeneration)
             assertEquals(19L, preview.capturedRevision)
 
-            val res = targetService.confirmRestore(preview, limits = fastLimits)
+            val res = targetService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
             // Generation MUST be local 7 + 1 = 8 (NOT source's 1 or 2).
             assertEquals(8L, res.newGeneration)
             assertEquals(1L, res.newRevision)
@@ -701,6 +701,7 @@ class S41FullBackupRestoreTest {
             try {
                 liveService.confirmRestore(
                     preview = validPreview,
+                    safetyBackupPassword = password,
                     limits = fastLimits,
                     isCancelled = { true },
                 )
@@ -750,7 +751,7 @@ class S41FullBackupRestoreTest {
             val stateAfterMutation = captureFullState(liveDb)
 
             try {
-                service.confirmRestore(preview, limits = fastLimits)
+                service.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
                 fail("Expected StaleRevisionException when live DB changed after preview")
             } catch (_: StaleRevisionException) {
                 // expected
@@ -762,7 +763,7 @@ class S41FullBackupRestoreTest {
             val preview2 = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
             liveDb.openHelper.writableDatabase.execSQL("UPDATE datasets SET generation = generation + 1 WHERE id = 1")
             try {
-                service.confirmRestore(preview2, limits = fastLimits)
+                service.confirmRestore(preview2, safetyBackupPassword = password, limits = fastLimits)
                 fail("Expected GenerationMismatchException when live generation changed after preview")
             } catch (_: GenerationMismatchException) {
                 // expected
@@ -827,7 +828,7 @@ class S41FullBackupRestoreTest {
 
             // 2. Invalid BackupLimits for safety backup -> SafetyBackupFailedException, DB untouched.
             try {
-                service.confirmRestore(preview, limits = BackupLimits(chunkSizeBytes = 1024))
+                service.confirmRestore(preview, safetyBackupPassword = password, limits = BackupLimits(chunkSizeBytes = 1024))
                 fail("Expected SafetyBackupFailedException on invalid safety limits")
             } catch (_: SafetyBackupFailedException) {
                 // expected
@@ -843,7 +844,7 @@ class S41FullBackupRestoreTest {
                 freeSpaceProvider = FreeSpaceProvider { 10L },
             )
             assertBackupFails(BackupErrorCode.INSUFFICIENT_SPACE) {
-                lowSpaceConfirmService.confirmRestore(preview, limits = fastLimits)
+                lowSpaceConfirmService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
             }
             assertEquals(beforeState, captureFullState(liveDb))
             assertEquals(beforeMeta, liveRepo.getDatasetMeta())
@@ -904,7 +905,7 @@ class S41FullBackupRestoreTest {
 
             // Perform restore -> generation advances from 1 to 2, drafts & receipts cleared.
             val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
-            val restoreRes = service.confirmRestore(preview, limits = fastLimits)
+            val restoreRes = service.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
             assertEquals(2L, restoreRes.newGeneration)
             assertNull(draftStore.loadDraft(oldDraftId))
 
@@ -1097,7 +1098,7 @@ class S41FullBackupRestoreTest {
 
             val restoredService = FullLedgerBackupService(appContext(), restoredDb, cacheDir)
             val preview = restoredService.prepareRestorePreview(backupFile, password, limits = fastLimits)
-            restoredService.confirmRestore(preview, limits = fastLimits)
+            restoredService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
 
             assertEquals("Receipts must be empty after restore", 0, countRows(restoredDb, "receipts"))
             val restoredRows = restoredDb.importDao().getAllRows()
@@ -1140,6 +1141,185 @@ class S41FullBackupRestoreTest {
             srcDb.close()
             restoredDb.close()
             cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1PersistentSafetyBackupAllowsRollbackExportAndDeleteWithoutLeakingSecrets() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-p1-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-p1-safety-")
+        val backupFile = File(cacheDir, "incoming.sktb")
+        val password = "P1-Rollback-Password-2026!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            // Seed liveDb with distinct pre-restore state.
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "live_c1",
+                Account("live_acc", "Личный до восстановления", AccountKind.MBANK, openingMinor = 333_300L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true),
+            )
+            liveRepo.recordExpense(
+                commandId = "live_c2",
+                operationId = "live_op_1",
+                accountId = "live_acc",
+                amountMinor = 12_300L,
+                occurredOn = LocalDate.of(2026, 4, 9),
+                note = "Секретная заметка до отката",
+            )
+            val preRestoreState = captureFullState(liveDb)
+
+            val service = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            assertNull(service.getLatestSafetyBackup())
+
+            val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val restoreRes = service.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+
+            // Safety backup MUST persist after successful restore!
+            val safetyInfo = service.getLatestSafetyBackup()
+            assertNotNull(safetyInfo)
+            assertNotNull(restoreRes.safetyBackup)
+            assertTrue(safetyInfo!!.file.exists() && safetyInfo.file.length() > BackupContainer.HEADER_BYTES)
+            assertEquals(1, safetyInfo.counts.accounts)
+            assertEquals(1, safetyInfo.counts.operations)
+            assertEquals(321_000L, safetyInfo.totals.activeAccountsBalanceMinor)
+
+            // Metadata file must NOT leak password or operation details.
+            val metaFile = File(safetyDir, "latest-safety-backup.meta.json")
+            assertTrue(metaFile.exists())
+            val metaText = metaFile.readText(StandardCharsets.UTF_8)
+            assertFalse("Meta must not leak password", metaText.contains("P1-Rollback-Password-2026!"))
+            assertFalse("Meta must not leak operation note", metaText.contains("Секретная заметка до отката"))
+
+            // Export safety backup to SAF stream produces exact encrypted bytes.
+            val exportedStream = ByteArrayOutputStream()
+            val exportedBytes = service.exportSafetyBackupToStream(exportedStream)
+            assertEquals(safetyInfo.file.length(), exportedBytes)
+            assertTrue(safetyInfo.file.readBytes().contentEquals(exportedStream.toByteArray()))
+
+            // Full rollback using the saved safety backup restores pre-restore state bit-for-bit!
+            val rollbackPreview = service.prepareRestorePreview(safetyInfo.file, password, limits = fastLimits)
+            val rollbackRes = service.confirmRestore(rollbackPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(restoreRes.newGeneration + 1L, rollbackRes.newGeneration)
+            assertEquals(preRestoreState, captureFullState(liveDb))
+
+            // Explicit delete removes safety backup cleanly.
+            assertTrue(service.deleteLatestSafetyBackup())
+            assertNull(service.getLatestSafetyBackup())
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2ApplyingRestoreIsNonCancellableAndExportToStreamWritesZeroBytesOnCancel() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-p2-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-p2-safety-")
+        val backupFile = File(cacheDir, "p2.sktb")
+        val password = "P2-Cancel-Password-2026".toCharArray()
+
+        try {
+            // Verify isCancellable contract on all phases.
+            assertFalse(BackupProgressPhase.APPLYING_RESTORE.isCancellable)
+            assertFalse(BackupProgressPhase.COMPLETED.isCancellable)
+            assertTrue(BackupProgressPhase.READING_DATABASE.isCancellable)
+            assertTrue(BackupProgressPhase.SERIALIZING.isCancellable)
+            assertTrue(BackupProgressPhase.ENCRYPTING.isCancellable)
+            assertTrue(BackupProgressPhase.DECRYPTING.isCancellable)
+            assertTrue(BackupProgressPhase.PARSING.isCancellable)
+            assertTrue(BackupProgressPhase.VERIFYING_TEMP_DB.isCancellable)
+            assertTrue(BackupProgressPhase.CREATING_SAFETY_BACKUP.isCancellable)
+
+            populateRichLedger(srcDb)
+            val srcState = captureFullState(srcDb)
+            val srcService = FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+
+            // 1. Cancel exportToStream during ENCRYPTING -> 0 bytes written to outputStream, temp files cleaned.
+            val sink = ByteArrayOutputStream()
+            var cancelExport = false
+            try {
+                srcService.exportToStream(
+                    outputStream = sink,
+                    password = password,
+                    limits = fastLimits,
+                    onProgress = { if (it.phase == BackupProgressPhase.ENCRYPTING) cancelExport = true },
+                    isCancelled = { cancelExport },
+                )
+                fail("Expected CancellationException when cancelling exportToStream during ENCRYPTING")
+            } catch (_: CancellationException) {
+                // expected
+            }
+            assertEquals("Cancelled exportToStream must not write partial bytes to SAF stream", 0, sink.size())
+            assertTrue("Cache dir must have no leftover export temp files", cacheDir.listFiles().orEmpty().isEmpty())
+
+            // Export valid backup for restore test.
+            srcService.exportToFile(backupFile, password, limits = fastLimits)
+
+            // 2. Flip isCancelled=true ONLY once APPLYING_RESTORE starts -> transaction completes & returns RestoreResult!
+            val liveService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val preview = liveService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            var cancelLate = false
+            val res = liveService.confirmRestore(
+                preview = preview,
+                safetyBackupPassword = password,
+                limits = fastLimits,
+                onProgress = { if (it.phase == BackupProgressPhase.APPLYING_RESTORE) cancelLate = true },
+                isCancelled = { cancelLate },
+            )
+            assertTrue(cancelLate)
+            assertEquals(2L, res.newGeneration)
+            assertEquals(srcState, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p3CleanupOrphanedTempFilesDeletesStaleCacheAndPreservesSafetyBackup() = runTest {
+        val db = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-p3-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-p3-safety-")
+
+        try {
+            val orphans = listOf(
+                File(cacheDir, "sakuta-backup-orphan.tmp"),
+                File(cacheDir, "sakuta-restore-orphan.tmp"),
+                File(cacheDir, "sakuta-temp-verify-orphan.db"),
+                File(cacheDir, "sakuta-temp-verify-orphan.db-wal"),
+                File(cacheDir, "sakuta-temp-verify-orphan.db-shm"),
+                File(cacheDir, "sakuta-export-plain-orphan.tmp"),
+                File(cacheDir, "sakuta-safety-staging-orphan.tmp"),
+            ).onEach { it.writeText("orphan") }
+            val unrelated = File(cacheDir, "other-app-cache.txt").apply { writeText("keep") }
+            val safetyFile = File(safetyDir, "latest-safety-backup.sktb").apply { writeText("keep-safety") }
+            val safetyMeta = File(safetyDir, "latest-safety-backup.meta.json").apply { writeText("{}") }
+
+            val service = FullLedgerBackupService(appContext(), db, cacheDir, safetyDir)
+            service.cleanupOrphanedTempFiles()
+
+            for (orphan in orphans) {
+                assertFalse("Orphan should be deleted: ${orphan.name}", orphan.exists())
+            }
+            assertTrue("Unrelated cache file must remain", unrelated.exists())
+            assertTrue("Safety backup file must remain", safetyFile.exists())
+            assertTrue("Safety backup meta must remain", safetyMeta.exists())
+        } finally {
+            db.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
         }
     }
 

@@ -149,6 +149,14 @@ private fun SakutaRoot(
         }
     }
 
+    val exportSafetyBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri != null) {
+            backupVm.exportSafetyBackup(uri)
+        }
+    }
+
     val openBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -170,8 +178,10 @@ private fun SakutaRoot(
     }
 
     val closeBackupScreen: () -> Unit = {
-        backupVm.onScreenClosed()
-        overlay = OverlayRoute.SETTINGS
+        if (backupState.canCancelActiveOperation) {
+            backupVm.onScreenClosed()
+            overlay = OverlayRoute.SETTINGS
+        }
     }
 
     BackHandler(enabled = overlay != OverlayRoute.NONE) {
@@ -241,6 +251,11 @@ private fun SakutaRoot(
                 onConfirmRestore = backupVm::confirmRestore,
                 onClearPreview = backupVm::clearPreview,
                 onCancelOperation = backupVm::cancelActiveOperation,
+                onSelectSafetyBackupForRestore = backupVm::selectSafetyBackupForRestore,
+                onRequestExportSafetyBackup = {
+                    exportSafetyBackupLauncher.launch(backupVm.defaultSafetyExportFileName())
+                },
+                onDeleteSafetyBackup = backupVm::deleteLatestSafetyBackup,
             )
         }
 
