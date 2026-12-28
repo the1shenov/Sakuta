@@ -141,8 +141,8 @@ class S32StabilizationRegressionTest {
         runTest(testDispatcher) {
             val today = LocalDate.of(2026, 4, 10)
             val gen = repo.getDatasetMeta().generation
-            repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, 100_000L, LocalDate.of(2026, 4, 1), isPrimary = true), gen)
-            repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, 50_000L, LocalDate.of(2026, 4, 1)), gen)
+            repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+            repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, openingMinor = 50_000L, openingOn = LocalDate.of(2026, 4, 1)), gen)
             repo.createCategory("cat_food", Category("food", "Продукты", CategoryKind.EXPENSE), gen)
 
             val handle = SavedStateHandle()
@@ -252,9 +252,9 @@ class S32StabilizationRegressionTest {
     fun accountDefaulting_transferSelfBlock_editCancel_andAnalyticsTd09Filter() = runTest(testDispatcher) {
         val today = LocalDate.of(2026, 4, 10)
         val gen = repo.getDatasetMeta().generation
-        repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, 100_000L, LocalDate.of(2026, 4, 1), isPrimary = true), gen)
-        repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, 50_000L, LocalDate.of(2026, 4, 1), hiddenOnHome = true), gen)
-        repo.createAccount("c_arch", Account("arch", "Старый", AccountKind.CARD, 10_000L, LocalDate.of(2026, 4, 1), archived = true), gen)
+        repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+        repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, openingMinor = 50_000L, openingOn = LocalDate.of(2026, 4, 1), hiddenOnHome = true), gen)
+        repo.createAccount("c_arch", Account("arch", "Старый", AccountKind.CARD, openingMinor = 10_000L, openingOn = LocalDate.of(2026, 4, 1), archived = true), gen)
         repo.setPrimaryAccount("c_prim", "mbank", gen)
         repo.recordExpense("e1", "e1", accountId = "mbank", amountMinor = 10_000L, occurredOn = today, expectedGeneration = gen)
         repo.recordExpense("e2", "e2", accountId = "cash", amountMinor = 4_000L, occurredOn = today, expectedGeneration = gen)
