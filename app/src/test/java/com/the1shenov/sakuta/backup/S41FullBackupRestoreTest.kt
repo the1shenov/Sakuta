@@ -25,15 +25,20 @@ import com.the1shenov.sakuta.domain.LedgerCalculator
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.domain.ReconciliationStatus
 import com.the1shenov.sakuta.domain.StaleRevisionException
+import com.the1shenov.sakuta.ui.EditorConflict
 import com.the1shenov.sakuta.ui.OperationEditorViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
+import kotlin.coroutines.ContinuationInterceptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -851,9 +856,9 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
-    fun generationRegressionBlocksStaleFormsCommandsDraftsAndEnforcesNewGenerationIdempotency() {
-        val testDispatcher = UnconfinedTestDispatcher()
-        Dispatchers.setMain(testDispatcher)
+    fun generationRegressionBlocksStaleFormsCommandsDraftsAndEnforcesNewGenerationIdempotency() = runBlocking {
+        val mainDispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        Dispatchers.setMain(mainDispatcher)
         val db = newInMemoryDb(direct = true)
         val cacheDir = newTempCacheDir("sakuta-s41-gen-reg-")
         val backupFile = File(cacheDir, "gen-reg.sktb")
@@ -861,151 +866,149 @@ class S41FullBackupRestoreTest {
         val today = LocalDate.of(2026, 4, 10)
 
         try {
-            runTest(testDispatcher) {
-                val repo = LedgerRepository(db)
-                val draftStore = DraftStore(db)
-                val service = FullLedgerBackupService(appContext(), db, cacheDir)
+            val repo = LedgerRepository(db)
+            val draftStore = DraftStore(db)
+            val service = FullLedgerBackupService(appContext(), db, cacheDir)
 
-                repo.createAccount(
-                    "c_acc",
-                    Account("acc_cash", "Наличные", AccountKind.CASH, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true),
-                )
-                repo.recordExpense(
-                    commandId = "c_op1",
-                    operationId = "op_1",
+            repo.createAccount(
+                "c_acc",
+                Account("acc_cash", "Наличные", AccountKind.CASH, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true),
+            )
+            repo.recordExpense(
+                commandId = "c_op1",
+                operationId = "op_1",
+                accountId = "acc_cash",
+                amountMinor = 10_000L,
+                occurredOn = today,
+                note = "Исходная",
+            )
+
+            // Export generation 1 snapshot (runs on Dispatchers.IO, resumes on JUnit main thread).
+            service.exportToFile(backupFile, password, limits = fastLimits)
+
+            // Open an edit form AND a new-draft form BEFORE restore (both capture generation = 1).
+            val staleEditVm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
+            staleEditVm.openForEdit("op_1")
+            withTimeout(5_000) { staleEditVm.state.first { it.isReady } }
+            assertEquals("100", staleEditVm.state.value.amountRaw)
+
+            val draftHandle = SavedStateHandle()
+            val staleNewVm = OperationEditorViewModel(repo, draftStore, draftHandle) { today }
+            staleNewVm.openNew("acc_cash", OperationKind.EXPENSE)
+            withTimeout(5_000) { staleNewVm.state.first { it.isReady } }
+            staleNewVm.onAmountChange("55")
+            staleNewVm.onNoteChange("Старый черновик")
+            repeat(5) { yield() }
+            val oldDraftId = draftHandle.get<String>(OperationEditorViewModel.KEY_DRAFT_ID)!!
+            assertNotNull(draftStore.loadDraft(oldDraftId))
+
+            // Perform restore -> generation advances from 1 to 2, drafts & receipts cleared.
+            val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val restoreRes = service.confirmRestore(preview, limits = fastLimits)
+            assertEquals(2L, restoreRes.newGeneration)
+            assertNull(draftStore.loadDraft(oldDraftId))
+
+            val stateRightAfterRestore = captureFullState(db)
+
+            // 1. Stale edit form from generation 1 tries to submit -> rejected, DB untouched!
+            staleEditVm.onAmountChange("999")
+            staleEditVm.submit()
+            withTimeout(5_000) { staleEditVm.state.first { !it.isSaving && it.conflict is EditorConflict.GenerationMismatch } }
+            assertNull(staleEditVm.state.value.savedOperationId)
+            assertTrue(staleEditVm.state.value.conflict is EditorConflict.GenerationMismatch)
+            assertEquals(stateRightAfterRestore, captureFullState(db))
+
+            // 2. Stale edit form tries to cancel operation -> rejected, DB untouched!
+            staleEditVm.cancelEditingOperation()
+            withTimeout(5_000) { staleEditVm.state.first { !it.isSaving && it.conflict is EditorConflict.GenerationMismatch } }
+            assertFalse(db.operationDao().getById("op_1")!!.cancelled)
+            assertEquals(stateRightAfterRestore, captureFullState(db))
+
+            // 3. Stale new-draft form from generation 1 tries to submit -> rejected, DB untouched!
+            staleNewVm.submit()
+            withTimeout(5_000) { staleNewVm.state.first { !it.isSaving && it.conflict is EditorConflict.GenerationMismatch } }
+            assertNull(staleNewVm.state.value.savedOperationId)
+            assertTrue(staleNewVm.state.value.conflict is EditorConflict.GenerationMismatch)
+            assertEquals(stateRightAfterRestore, captureFullState(db))
+
+            // 4. Stale DraftStore.saveDraft with old generation = 1 returns false and does not persist.
+            val staleSaved = draftStore.saveDraft(
+                DraftEntity(
+                    id = oldDraftId,
+                    kind = OperationKind.EXPENSE.name,
+                    amountRaw = "55",
                     accountId = "acc_cash",
-                    amountMinor = 10_000L,
-                    occurredOn = today,
-                    note = "Исходная",
-                )
+                    targetAccountId = null,
+                    categoryId = null,
+                    occurredOn = today.toString(),
+                    note = "Не должен сохраниться",
+                    feeRaw = "",
+                    updatedAtEpochMs = 9999L,
+                ),
+                expectedGeneration = 1L,
+            )
+            assertFalse(staleSaved)
+            assertNull(draftStore.loadDraft(oldDraftId))
 
-                // Export generation 1 snapshot.
-                service.exportToFile(backupFile, password, limits = fastLimits)
-
-                // Open an edit form AND a new-draft form BEFORE restore (both capture generation = 1).
-                val staleEditVm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
-                staleEditVm.openForEdit("op_1")
-                advanceUntilIdle()
-                assertEquals("100", staleEditVm.state.value.amountRaw)
-
-                val draftHandle = SavedStateHandle()
-                val staleNewVm = OperationEditorViewModel(repo, draftStore, draftHandle) { today }
-                staleNewVm.openNew("acc_cash", OperationKind.EXPENSE)
-                advanceUntilIdle()
-                staleNewVm.onAmountChange("55")
-                staleNewVm.onNoteChange("Старый черновик")
-                advanceUntilIdle()
-                val oldDraftId = draftHandle.get<String>(OperationEditorViewModel.KEY_DRAFT_ID)!!
-                assertNotNull(draftStore.loadDraft(oldDraftId))
-
-                // Perform restore -> generation advances from 1 to 2, drafts & receipts cleared.
-                val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
-                val restoreRes = service.confirmRestore(preview, limits = fastLimits)
-                assertEquals(2L, restoreRes.newGeneration)
-                assertNull(draftStore.loadDraft(oldDraftId))
-
-                val stateRightAfterRestore = captureFullState(db)
-
-                // 1. Stale edit form from generation 1 tries to submit -> rejected, DB untouched!
-                staleEditVm.onAmountChange("999")
-                staleEditVm.submit()
-                advanceUntilIdle()
-                assertNull(staleEditVm.state.value.savedOperationId)
-                assertNotNull(staleEditVm.state.value.error)
-                assertEquals(stateRightAfterRestore, captureFullState(db))
-
-                // 2. Stale edit form tries to cancel operation -> rejected, DB untouched!
-                staleEditVm.cancelEditingOperation()
-                advanceUntilIdle()
-                assertFalse(db.operationDao().getById("op_1")!!.cancelled)
-                assertEquals(stateRightAfterRestore, captureFullState(db))
-
-                // 3. Stale new-draft form from generation 1 tries to submit -> rejected, DB untouched!
-                staleNewVm.submit()
-                advanceUntilIdle()
-                assertNull(staleNewVm.state.value.savedOperationId)
-                assertNotNull(staleNewVm.state.value.error)
-                assertEquals(stateRightAfterRestore, captureFullState(db))
-
-                // 4. Stale DraftStore.saveDraft with old generation = 1 returns false and does not persist.
-                val staleSaved = draftStore.saveDraft(
-                    DraftEntity(
-                        id = oldDraftId,
-                        kind = OperationKind.EXPENSE.name,
-                        amountRaw = "55",
-                        accountId = "acc_cash",
-                        targetAccountId = null,
-                        categoryId = null,
-                        occurredOn = today.toString(),
-                        note = "Не должен сохраниться",
-                        feeRaw = "",
-                        updatedAtEpochMs = 9999L,
-                    ),
-                    expectedGeneration = 1L,
-                )
-                assertFalse(staleSaved)
-                assertNull(draftStore.loadDraft(oldDraftId))
-
-                // 5. Deferred repository commands with old expectedGeneration = 1 are rejected!
-                assertGenerationMismatch {
-                    repo.recordExpense("cmd_old_1", "op_old_1", accountId = "acc_cash", amountMinor = 1_000L, occurredOn = today, expectedGeneration = 1L)
-                }
-                assertGenerationMismatch {
-                    repo.editOperation("cmd_old_2", "op_1", expectedVersion = 1L, expectedGeneration = 1L, newAmountMinor = 2_000L)
-                }
-                assertGenerationMismatch {
-                    repo.cancelOperation("cmd_old_3", "op_1", expectedVersion = 1L, expectedGeneration = 1L)
-                }
-                assertGenerationMismatch {
-                    repo.updateViewSettings(recentLimit = 30, expectedGeneration = 1L)
-                }
-                assertGenerationMismatch {
-                    repo.resetHomeViewSettings(expectedGeneration = 1L)
-                }
-                assertEquals(stateRightAfterRestore, captureFullState(db))
-
-                // 6. In NEW generation (2): same commandId with same payload is idempotent; different payload conflicts!
-                val firstOutcome = repo.recordExpense(
-                    commandId = "cmd_gen2_same",
-                    operationId = "op_gen2_1",
-                    accountId = "acc_cash",
-                    amountMinor = 3_500L,
-                    occurredOn = today,
-                    note = "Покупка в новом поколении",
-                    expectedGeneration = 2L,
-                )
-                assertFalse(firstOutcome.replayed)
-                assertEquals(2L, firstOutcome.generation)
-
-                val replayOutcome = repo.recordExpense(
-                    commandId = "cmd_gen2_same",
-                    operationId = "op_gen2_1",
-                    accountId = "acc_cash",
-                    amountMinor = 3_500L,
-                    occurredOn = today,
-                    note = "Покупка в новом поколении",
-                    expectedGeneration = 2L,
-                )
-                assertTrue(replayOutcome.replayed)
-                assertEquals(firstOutcome.resultId, replayOutcome.resultId)
-                assertEquals(2, db.operationDao().getAll().size)
-
-                try {
-                    repo.recordExpense(
-                        commandId = "cmd_gen2_same",
-                        operationId = "op_gen2_1",
-                        accountId = "acc_cash",
-                        amountMinor = 9_900L, // changed payload!
-                        occurredOn = today,
-                        note = "Другой payload",
-                        expectedGeneration = 2L,
-                    )
-                    fail("Expected CommandConflictException for same commandId with different payload")
-                } catch (_: CommandConflictException) {
-                    // expected
-                }
-                assertEquals(2, db.operationDao().getAll().size)
+            // 5. Deferred repository commands with old expectedGeneration = 1 are rejected!
+            assertGenerationMismatch {
+                repo.recordExpense("cmd_old_1", "op_old_1", accountId = "acc_cash", amountMinor = 1_000L, occurredOn = today, expectedGeneration = 1L)
             }
+            assertGenerationMismatch {
+                repo.editOperation("cmd_old_2", "op_1", expectedVersion = 1L, expectedGeneration = 1L, newAmountMinor = 2_000L)
+            }
+            assertGenerationMismatch {
+                repo.cancelOperation("cmd_old_3", "op_1", expectedVersion = 1L, expectedGeneration = 1L)
+            }
+            assertGenerationMismatch {
+                repo.updateViewSettings(recentLimit = 30, expectedGeneration = 1L)
+            }
+            assertGenerationMismatch {
+                repo.resetHomeViewSettings(expectedGeneration = 1L)
+            }
+            assertEquals(stateRightAfterRestore, captureFullState(db))
+
+            // 6. In NEW generation (2): same commandId with same payload is idempotent; different payload conflicts!
+            val firstOutcome = repo.recordExpense(
+                commandId = "cmd_gen2_same",
+                operationId = "op_gen2_1",
+                accountId = "acc_cash",
+                amountMinor = 3_500L,
+                occurredOn = today,
+                note = "Покупка в новом поколении",
+                expectedGeneration = 2L,
+            )
+            assertFalse(firstOutcome.replayed)
+            assertEquals(2L, firstOutcome.generation)
+
+            val replayOutcome = repo.recordExpense(
+                commandId = "cmd_gen2_same",
+                operationId = "op_gen2_1",
+                accountId = "acc_cash",
+                amountMinor = 3_500L,
+                occurredOn = today,
+                note = "Покупка в новом поколении",
+                expectedGeneration = 2L,
+            )
+            assertTrue(replayOutcome.replayed)
+            assertEquals(firstOutcome.resultId, replayOutcome.resultId)
+            assertEquals(2, db.operationDao().getAll().size)
+
+            try {
+                repo.recordExpense(
+                    commandId = "cmd_gen2_same",
+                    operationId = "op_gen2_1",
+                    accountId = "acc_cash",
+                    amountMinor = 9_900L, // changed payload!
+                    occurredOn = today,
+                    note = "Другой payload",
+                    expectedGeneration = 2L,
+                )
+                fail("Expected CommandConflictException for same commandId with different payload")
+            } catch (_: CommandConflictException) {
+                // expected
+            }
+            assertEquals(2, db.operationDao().getAll().size)
         } finally {
             db.close()
             cacheDir.deleteRecursively()
