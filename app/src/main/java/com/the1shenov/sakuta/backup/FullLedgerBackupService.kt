@@ -11,9 +11,11 @@ import com.the1shenov.sakuta.domain.GenerationMismatchException
 import com.the1shenov.sakuta.domain.LedgerConstants
 import com.the1shenov.sakuta.domain.StaleRevisionException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -31,6 +33,7 @@ import java.util.Arrays
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.suspendCoroutine
 
 enum class BackupProgressPhase {
     READING_DATABASE,
@@ -497,93 +500,101 @@ class FullLedgerBackupService(
             throw t
         }
 
-        // Block 2 (non-cancellable, NO outer cancellable withContext): atomic DB replacement +
-        // promote pending-safety-* -> latest-safety-backup.* ONLY after commit succeeds.
-        return withContext(Dispatchers.IO + NonCancellable) {
-            withActiveTempOp {
-                onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
+        // Block 2 (non-cancellable): atomic DB replacement + promote pending-safety-* -> latest-safety-backup.*
+        // Uses suspendCoroutine (resumeWith, not resumeCancellableWith) so even if the caller's Job
+        // is cancelled during APPLYING_RESTORE, the transaction completes and returns RestoreResult
+        // instead of swallowing it with JobCancellationException.
+        return suspendCoroutine { cont ->
+            CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                cont.resumeWith(
+                    runCatching {
+                        withActiveTempOp {
+                            onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
 
-                val committed = try {
-                    db.withTransaction {
-                        val existingDataset = db.datasetDao().get()
-                        val liveDataset = existingDataset ?: DatasetEntity(
-                            id = 1,
-                            generation = 1L,
-                            revision = 0L,
-                            updatedAtEpochMs = clockEpochMs(),
-                        ).also { db.datasetDao().insert(it) }
+                            val committed = try {
+                                db.withTransaction {
+                                    val existingDataset = db.datasetDao().get()
+                                    val liveDataset = existingDataset ?: DatasetEntity(
+                                        id = 1,
+                                        generation = 1L,
+                                        revision = 0L,
+                                        updatedAtEpochMs = clockEpochMs(),
+                                    ).also { db.datasetDao().insert(it) }
 
-                        // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
-                        ensurePreviewMatchesLive(preview, liveDataset)
+                                    // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
+                                    ensurePreviewMatchesLive(preview, liveDataset)
 
-                        // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
-                        db.importDao().deleteAllAllocations()
-                        db.reconciliationDao().deleteAll()
-                        db.importDao().deleteAllRows()
-                        db.importDao().deleteAllBatches()
-                        db.postingDao().deleteAll()
-                        db.operationDao().clearOriginalLinks()
-                        db.operationDao().deleteAll()
-                        db.categoryDao().deleteAll()
-                        db.accountDao().deleteAll()
-                        db.settingsDao().deleteAll()
-                        db.draftDao().deleteAll()
-                        db.receiptDao().deleteAll()
+                                    // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
+                                    db.importDao().deleteAllAllocations()
+                                    db.reconciliationDao().deleteAll()
+                                    db.importDao().deleteAllRows()
+                                    db.importDao().deleteAllBatches()
+                                    db.postingDao().deleteAll()
+                                    db.operationDao().clearOriginalLinks()
+                                    db.operationDao().deleteAll()
+                                    db.categoryDao().deleteAll()
+                                    db.accountDao().deleteAll()
+                                    db.settingsDao().deleteAll()
+                                    db.draftDao().deleteAll()
+                                    db.receiptDao().deleteAll()
 
-                        // 2. Insert all validated working tables in FK-safe order.
-                        val snap = preview.snapshot
-                        if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
-                        if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
-                        if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
-                        if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
-                        if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
-                        if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
-                        if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
-                        if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
-                        if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
+                                    // 2. Insert all validated working tables in FK-safe order.
+                                    val snap = preview.snapshot
+                                    if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
+                                    if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
+                                    if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
+                                    if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
+                                    if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
+                                    if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
+                                    if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
+                                    if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
+                                    if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
 
-                        // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
-                        val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
-                        val now = clockEpochMs()
-                        db.datasetDao().update(
-                            liveDataset.copy(
-                                generation = nextGeneration,
-                                revision = 1L,
-                                updatedAtEpochMs = now,
-                            ),
-                        )
+                                    // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
+                                    val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
+                                    val now = clockEpochMs()
+                                    db.datasetDao().update(
+                                        liveDataset.copy(
+                                            generation = nextGeneration,
+                                            revision = 1L,
+                                            updatedAtEpochMs = now,
+                                        ),
+                                    )
 
-                        RestoreResult(
-                            newGeneration = nextGeneration,
-                            newRevision = 1L,
-                            restoredAtEpochMs = now,
-                            counts = snap.counts,
-                            totals = snap.totals,
-                        )
-                    }
-                } catch (t: Throwable) {
-                    // Transaction failed/rolled back: delete ONLY pending-safety-*, preserving latest-safety-backup!
-                    pendingSafety.deleteQuietly()
-                    throw t
-                }
+                                    RestoreResult(
+                                        newGeneration = nextGeneration,
+                                        newRevision = 1L,
+                                        restoredAtEpochMs = now,
+                                        counts = snap.counts,
+                                        totals = snap.totals,
+                                    )
+                                }
+                            } catch (t: Throwable) {
+                                // Transaction failed/rolled back: delete ONLY pending-safety-*, preserving latest-safety-backup!
+                                pendingSafety.deleteQuietly()
+                                throw t
+                            }
 
-                // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
-                val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-                val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
-                val promotedInfo = runCatching {
-                    moveAtomicallyOrReplace(pendingSafety.sktbFile, finalSktbFile)
-                    moveAtomicallyOrReplace(pendingSafety.metaFile, finalMetaFile)
-                    SafetyBackupInfo(
-                        file = finalSktbFile,
-                        createdAtEpochMs = pendingSafety.createdAtEpochMs,
-                        counts = pendingSafety.counts,
-                        totals = pendingSafety.totals,
-                    )
-                }.getOrNull()
+                            // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
+                            val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+                            val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+                            val promotedInfo = runCatching {
+                                moveAtomicallyOrReplace(pendingSafety.sktbFile, finalSktbFile)
+                                moveAtomicallyOrReplace(pendingSafety.metaFile, finalMetaFile)
+                                SafetyBackupInfo(
+                                    file = finalSktbFile,
+                                    createdAtEpochMs = pendingSafety.createdAtEpochMs,
+                                    counts = pendingSafety.counts,
+                                    totals = pendingSafety.totals,
+                                )
+                            }.getOrNull()
 
-                val finalResult = committed.copy(safetyBackup = promotedInfo)
-                onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
-                finalResult
+                            val finalResult = committed.copy(safetyBackup = promotedInfo)
+                            onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+                            finalResult
+                        }
+                    },
+                )
             }
         }
     }
