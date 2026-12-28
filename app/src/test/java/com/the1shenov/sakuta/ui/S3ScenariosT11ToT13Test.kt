@@ -243,4 +243,42 @@ class S3ScenariosT11ToT13Test {
         repo.archiveOrDeleteAccount("arch_mbank", "mbank", expectedGeneration = gen)
         assertNull(repo.getSettings().primaryAccountId)
     }
+
+    @Test
+    fun s31_balanceMaskingPersistence_andAnalyticsMatchesLedgerCalculator() = runTest(testDispatcher) {
+        val openDate = LocalDate.of(2026, 4, 1)
+        val gen = repo.getDatasetMeta().generation
+        repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 1_000_000L, openingOn = openDate, isPrimary = true), gen)
+        repo.createCategory("cat_food", Category("food", "Продукты", CategoryKind.EXPENSE), gen)
+        repo.recordIncome("op1", "op1", accountId = "mbank", amountMinor = 500_000L, occurredOn = LocalDate.of(2026, 4, 2), expectedGeneration = gen)
+        repo.recordExpense("op2", "op2", accountId = "mbank", amountMinor = 120_000L, occurredOn = LocalDate.of(2026, 4, 3), categoryId = "food", expectedGeneration = gen)
+
+        // Eye-icon privacy toggle persists via UiPreferences and masks TalkBack amounts.
+        val prefs = com.the1shenov.sakuta.data.InMemoryUiPreferences(initialHidden = false)
+        val vm = SakutaViewModel(repo, prefs) { LocalDate.of(2026, 4, 8) }
+        assertEquals(false, vm.uiState.value.hideBalances)
+        vm.toggleHideBalances()
+        assertEquals(true, vm.uiState.value.hideBalances)
+        assertEquals(true, prefs.isBalanceHidden())
+
+        val snap = repo.readLedgerSnapshot()
+        val uiState = SakutaUiState(
+            isLoading = false,
+            snapshot = snap,
+            homeDate = LocalDate.of(2026, 4, 8),
+            analyticsPeriod = AnalyticsPeriod.MONTH,
+            analyticsAnchorDate = LocalDate.of(2026, 4, 8),
+            hideBalances = true,
+        )
+        val rows = SakutaViewModel.computeHistoryRows(uiState)
+        val maskedTb = SakutaFormatters.operationTalkBackDescription(rows.first(), hideBalances = true)
+        assertTrue(maskedTb.contains("сумма скрыта"))
+
+        val analytics = SakutaViewModel.computeAnalyticsSummary(uiState)!!
+        assertEquals(500_000L, analytics.summary.incomeMinor)
+        assertEquals(120_000L, analytics.summary.netExpenseMinor)
+        assertEquals(1, analytics.categories.size)
+        assertEquals("Продукты", analytics.categories.single().name)
+        assertEquals(100, analytics.categories.single().sharePercent)
+    }
 }

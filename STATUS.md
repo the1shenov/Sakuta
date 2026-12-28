@@ -1,38 +1,39 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-28 (этап S3, после архитектурного ревью и аудита `gpt-6.3-astra --effort high`, ветка `s3/ui-and-manual-entry`)
+Последнее обновление: 2026-12-28 (этап **S3.1 — UI Polish & Liquid Glass**, ветка `s3.1/ui-polish`, версия `0.0.2` / `versionCode = 2`)
 
-## 1. Цель этапа S3
-Реализовать ручной ввод, экраны «Главная» (компактный дашборд в чёрно-бело-красно-серой теме), «История», «Счета», «Настройки», аналитику месяца, локальные черновики вне журнала, защиту от двойного тапа/сбоев (T11), конфликтов версий/поколений (T12) и скрытие счетов/переименование категорий/темы/TalkBack (T13).
+## 1. Цель этапа S3.1
+Довести интерфейс S3 до уровня современного iOS Monochrome + AMOLED Black + Liquid Glass финансового приложения по итогам тестирования APK на Redmi Note 14 Pro 4G, не изменяя схему Room v2, финансовую математику, `applicationId` и правила расчёта баланса.
 
 ## 2. Среда исполнения
 - **Тип:** Android ARM64 (`aarch64`, `com.agy` sandbox).
-- **JDK / Android SDK:** отсутствуют локально на устройстве — сборка и прогон JVM/Robolectric тестов выполняются через GitHub Actions CI (`.github/workflows/android-debug.yml`) после пуша ветки с разрешения владельца.
-- **Аудит и дизайн:** `codex-cli 0.177.4` (`gpt-6.3-astra`, `reasoning_effort = high`) + визуальный макет Nano Banana.
+- **JDK / Android SDK:** локально отсутствуют — сборка, lint и unit/Robolectric тесты выполняются в GitHub Actions CI (`.github/workflows/android-debug.yml`), визуальная проверка APK — вручную на Redmi Note 14 Pro 4G.
+- **Инструменты:** Nano Banana 3 (визуальный макет), `codex-cli 0.177.4` (`gpt-6.3-astra`, `reasoning_effort = high`).
 
-## 3. Ключевые решения S3 и итоги двух проходов `gpt-6.3-astra --effort high`
-- **Схема Room v2 сохранена без изменений** (миграция не потребовалась):
-  - `DraftStore` хранит черновики в таблице `drafts` вне журнала; `SavedStateHandle` хранит только ID (`draftId`, `editingOperationId`).
-  - Детерминированные `commandId`/`operationId`/`postingId` выводятся из `DraftEntity.id` (UUID); `commitDraft` в одной транзакции Room записывает операцию, `Receipt` и удаляет черновик. Поздние автосохранения используют `updateExisting` с проверкой `generation` и не воскрешают удалённый черновик.
-  - Ручные операции по счёту `MBANK` создаются в статусе `PENDING` (`postedOn = null`), чтобы сразу учитываться в «По записям», но не конфликтовать с банковской сверкой (T08).
-- **Единый источник истины и дизайн (iOS-стиль, строго чёрный + белый):**
-  - `AccountEntity.hiddenOnHome` — источник истины для видимости счёта; `SettingsEntity.primaryAccountId` синхронизируется транзакционно с `AccountEntity.isPrimary` и очищается при архивации основного счёта.
-  - По референсам владельца `SakutaTheme` переведена на строгую монохромную iOS-палитру (только чистый OLED-чёрный `#000000` без серо-фиолетового оттенка и чистый белый `#FFFFFF`, контраст 21:1, режимы `DARK` / `LIGHT` / `SYSTEM`): белая Hero-карточка баланса на `#000000` с пилл-чипами счетов и круглыми чёрными быстрыми действиями, тёмные `#080808`-карточки с тонкой обводкой `#1F1F1F` и плавающая iOS-пилюля навигации с центральной белой кнопкой `+`.
-- **Исправления по аудиту Astra 6.3 (`--effort high`):**
-  - Исправлен API `MoneyParser.parseTyiyn()` / `AmountParseResult.Valid.minorUnits` во всех файлах S3.
-  - Добавлены: восстановление редактора после смерти процесса (`restoreIfNeeded`), синхронный сброс состояния перед открытием формы, проверка `expectedGeneration` + `expectedOriginalVersion` при оформлении возврата, `BackHandler` для сохранения позиции истории, `CheckedMoneyMath.addExact` для суммы скрытых счетов, мульти-фильтр типов (`EXPENSE+FEE`, `EXPENSE+FEE+REFUND`), наследование категории возврата в истории, нейтральный знак перевода в общем списке, обновление гражданской даты `Asia/Bishkek`, обработка ошибок хранилища без падения UI.
+## 3. Ключевые изменения S3.1
+- **Дизайн-система (`ui/design/`):**
+  - `SakutaDesignSystem.kt` — единая палитра AMOLED Black (`#000000`, `#0A0A0A`, `#111111`, `#FFFFFF`, `#B5B5B5`, `#8E8E8E`, `#242424`) + адаптированные светлая и системная темы, единые отступы, скругления, кривые анимаций и встроенный локальный шрифт **Inter** (`res/font/inter_variable.ttf`, OFL-1.1, кириллица + `tnum` табличные цифры; системный декоративный шрифт телефона больше не просачивается).
+  - `LiquidGlass.kt` — нативный Compose-эффект Liquid Glass (`PROMINENT` / `MODERATE` / `SUBTLE` / `MINIMAL` без размытия текста, с тонкой градиентной световой кромкой, верхним бликом, лёгкой внутренней глубиной и плавным fallback на API 26–36) + `pressScaleClickable` (0.96–0.98) с тактильным откликом и учётом системных настроек анимаций.
+  - `SakutaIcons.kt` — единый комплект минималистичных векторных иконок (House, History, Plus, Wallet, Chart, Settings, Eye, Search, Sliders, MoreHorizontal, BackArrow, DragHandle, Bank, Cash, Card, Transfer и др.).
+- **Навигация и экраны:**
+  - **Нижняя навигация:** `Главная | История | + | Счета | Аналитика` в плавающей Liquid Glass капсуле с пружинной анимацией активного индикатора, гарантированным зазором вокруг центральной `+`, скрытием при открытой клавиатуре и без дубля «Опции». Настройки открываются шестерёнкой в шапке.
+  - **Главная:** компактная шапка (`22sp SemiBold` + шестерёнка), компактная белая карточка баланса (`31sp SemiBold tnum` + `19sp Medium` «сом», анимация значения, иконка глаза с сохранением в `UiPreferences` и полным маскированием сумм), 3 быстрые кнопки **Перевод / Расход / Доход** *(на этапе S4 третья кнопка «Доход» будет заменена на «Импорт»)*, автоскрытие пустого блока «Последняя выписка», компактная 3-колоночная сводка месяца (`Доходы | Расходы | Разница`) + раскрывающийся блок «Подробнее», недавние операции с группировкой по дате.
+  - **Аналитика (`AnalyticsScreen.kt`):** полноценная вкладка с периодами (Неделя / Месяц / Квартал / Год), компактными карточками KPI и монохромной разбивкой категорий со штриховкой/прозрачностью (без цвета).
+  - **Счета:** компактные карточки с иконкой счёта, балансом справа и меню `•••` в iOS Bottom Sheet (переименование, скрытие, основной счёт, архивация/удаление с подтверждением).
+  - **История:** компактный поиск + кнопка `Sliders` со счётчиком активных фильтров, чипы активных фильтров и iOS Bottom Sheet фильтров.
+  - **Настройки:** стрелка назад, сгруппированные iOS-секции, сегментированные переключатели, drag-and-drop + доступные кнопки `↑/↓` для порядка блоков, отображение версии приложения.
+  - **Форма операции:** крупная центральная сумма, минималистичная монохромная цифровая клавиатура, сегментированный переключатель, белая кнопка «Сохранить» с чёрным текстом, все гарантии T11/T12 сохранены.
+- **Версионирование:** закреплены правила `MAJOR.MINOR.PATCH` в `AGENTS.md` §10; для выпуска S3.1 версия повышена `0.0.1-s0 (1)` → `0.0.2 (2)`.
 
-## 4. Ключевые файлы S3
-- `app/src/main/java/com/the1shenov/sakuta/data/{DraftStore,LedgerDaos,LedgerRepository}.kt`
-- `app/src/main/java/com/the1shenov/sakuta/SakutaApp.kt`
-- `app/src/main/java/com/the1shenov/sakuta/ui/{SakutaTheme,SakutaFormatters,SakutaViewModel,OperationEditorViewModel,HomeScreen,HistoryScreen,AccountsAndSettingsScreens,OperationEditorScreen,MainActivity}.kt`
+## 4. Ключевые файлы S3.1
+- `app/src/main/res/font/inter_variable.ttf`
+- `app/src/main/java/com/the1shenov/sakuta/data/UiPreferences.kt`
+- `app/src/main/java/com/the1shenov/sakuta/ui/design/{SakutaDesignSystem,LiquidGlass,SakutaIcons}.kt`
+- `app/src/main/java/com/the1shenov/sakuta/ui/{SakutaTheme,SakutaFormatters,SakutaViewModel,MainActivity,HomeScreen,AnalyticsScreen,HistoryScreen,AccountsAndSettingsScreens,OperationEditorScreen}.kt`
 - `app/src/test/java/com/the1shenov/sakuta/ui/S3ScenariosT11ToT13Test.kt`
+- `app/build.gradle.kts`, `AGENTS.md`
 
-## 5. Проверки
-| Проверка | Среда | Статус |
-|---|---|---|
-| Архитектурное ревью + статический аудит кода | `gpt-6.3-astra` (`high`) | Пройдено, все 13 замечаний (P0–P1) исправлены |
-| `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` | Локально (Android ARM64) | Пропущено (нет JDK/SDK локально; требуется запуск в GitHub Actions CI) |
+- **Аудит `gpt-6.3-astra --effort high`:** 0 P0-блокеров, все 9 замечаний P1 исправлены (убрано обрезание суммы 12 символами, автоскрытие встроенной клавиатуры при открытой системной IME, маскирование суммы в редакторе и диалоге возврата при `hideBalances`, обезличенная ошибка переполнения, корректный знак отрицательных чистых расходов, точный период аналитики при переходе в историю, уникальный подсчёт операций и `BigInteger`-доли в аналитике, прокручиваемый Bottom Sheet фильтров, отсутствие `Ellipsis` на денежных суммах при 200%).
 
-## 6. Блокер / Следующее действие
-Локально нет JDK/SDK. С согласия владельца: закоммитить и запушить `s3/ui-and-manual-entry`, открыть PR #4, дождаться зелёного CI (`android-debug.yml`, включая тесты T11–T13) и проверить APK на Redmi.
+## 5. Следующее действие
+Запушить `s3.1/ui-polish`, открыть PR #5, дождаться зелёного GitHub Actions CI (T01–T13 + S3.1) и сохранить debug APK в `Download` для ручной проверки на Redmi Note 14 Pro 4G (без авто-мержа!).

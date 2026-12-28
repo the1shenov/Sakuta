@@ -5,33 +5,41 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,15 +50,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.the1shenov.sakuta.SakutaApp
 import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.ui.design.GlassIntensity
+import com.the1shenov.sakuta.ui.design.LiquidGlassSurface
+import com.the1shenov.sakuta.ui.design.LocalSakutaPalette
+import com.the1shenov.sakuta.ui.design.SakutaIcons
+import com.the1shenov.sakuta.ui.design.SakutaMotion
+import com.the1shenov.sakuta.ui.design.SakutaRadii
+import com.the1shenov.sakuta.ui.design.SakutaSpacing
+import com.the1shenov.sakuta.ui.design.pressScaleClickable
+import com.the1shenov.sakuta.ui.design.rememberAnimationsEnabled
 
 private enum class OverlayRoute {
     NONE,
@@ -63,8 +83,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as SakutaApp
+        val versionDisplay = runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            val code = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            "${info.versionName ?: "0.0.2"} ($code)"
+        }.getOrDefault("0.0.2")
+
         setContent {
-            val mainVm: SakutaViewModel = viewModel(factory = SakutaViewModel.factory(app.repository))
+            val mainVm: SakutaViewModel = viewModel(
+                factory = SakutaViewModel.factory(app.repository, app.uiPreferences),
+            )
             val editorVm: OperationEditorViewModel = viewModel(
                 factory = OperationEditorViewModel.factory(app.repository, app.draftStore),
             )
@@ -75,6 +108,7 @@ class MainActivity : ComponentActivity() {
                 SakutaRoot(
                     state = state,
                     editorState = editorState,
+                    versionDisplay = versionDisplay,
                     mainVm = mainVm,
                     editorVm = editorVm,
                 )
@@ -83,14 +117,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SakutaRoot(
     state: SakutaUiState,
     editorState: OperationEditorState,
+    versionDisplay: String,
     mainVm: SakutaViewModel,
     editorVm: OperationEditorViewModel,
 ) {
+    val palette = LocalSakutaPalette.current
     var overlay by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
     val historyListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -129,10 +164,12 @@ private fun SakutaRoot(
         OverlayRoute.SETTINGS -> {
             SettingsScreen(
                 state = state,
+                versionDisplay = versionDisplay,
                 onClose = { overlay = OverlayRoute.NONE },
                 onSetThemeMode = mainVm::setThemeMode,
                 onSetRecentLimit = mainVm::setRecentLimit,
                 onMoveSection = mainVm::moveHomeSection,
+                onReorderSections = mainVm::reorderHomeSections,
                 onResetHomeView = mainVm::resetHomeView,
                 onCreateCategory = mainVm::createCategory,
                 onRenameCategory = mainVm::renameCategory,
@@ -146,6 +183,7 @@ private fun SakutaRoot(
                 accounts = state.activeAccounts,
                 categories = state.snapshot?.categories.orEmpty(),
                 today = state.homeDate,
+                hideBalances = state.hideBalances,
                 onClose = { overlay = OverlayRoute.NONE },
                 onKindChange = editorVm::onKindChange,
                 onAmountChange = editorVm::onAmountChange,
@@ -163,103 +201,112 @@ private fun SakutaRoot(
         }
 
         OverlayRoute.NONE -> {
+            val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background),
+                    .background(palette.background),
             ) {
                 Scaffold(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = palette.background,
                     topBar = {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.background,
-                                titleContentColor = MaterialTheme.colorScheme.onBackground,
-                            ),
-                            title = {
-                                Text(
-                                    text = when (state.selectedTab) {
-                                        SakutaTab.HOME -> "Sakuta"
-                                        SakutaTab.HISTORY -> "История"
-                                        SakutaTab.ACCOUNTS -> "Счета"
-                                    },
-                                    fontWeight = FontWeight.Bold,
-                                )
+                        SakutaCompactTopBar(
+                            title = when (state.selectedTab) {
+                                SakutaTab.HOME -> "Sakuta"
+                                SakutaTab.HISTORY -> "История"
+                                SakutaTab.ACCOUNTS -> "Счета"
+                                SakutaTab.ANALYTICS -> "Аналитика"
                             },
-                            actions = {
-                                TextButton(
-                                    onClick = { overlay = OverlayRoute.SETTINGS },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text("Настройки", color = MaterialTheme.colorScheme.onBackground)
-                                }
-                            },
+                            onOpenSettings = { overlay = OverlayRoute.SETTINGS },
                         )
                     },
                     snackbarHost = {
                         SnackbarHost(
                             hostState = snackbarHostState,
-                            modifier = Modifier.padding(bottom = 84.dp),
+                            modifier = Modifier.padding(bottom = 92.dp),
                         )
                     },
                 ) { innerPadding ->
                     Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                        when (state.selectedTab) {
-                            SakutaTab.HOME -> HomeScreen(
-                                state = state,
-                                onSelectAccountFilter = mainVm::setHomeAccountFilter,
-                                onStepMonth = { delta -> mainVm.setHomeDate(state.homeDate.plusMonths(delta.toLong())) },
-                                onQuickAction = openNewOperation,
-                                onOpenAccountsTab = { mainVm.selectTab(SakutaTab.ACCOUNTS) },
-                                onOpenAllHistory = { mainVm.selectTab(SakutaTab.HISTORY) },
-                                onCreateFirstAccount = { name, kind, openingRaw, date ->
-                                    mainVm.createAccount(name, kind, openingRaw, date, makePrimary = true)
-                                },
-                                onOpenSummaryHistory = mainVm::openHistoryFromSummary,
-                                onOpenOperation = { opId ->
-                                    editorVm.openForEdit(opId)
-                                    overlay = OverlayRoute.EDITOR
-                                },
-                                onRetryLoad = mainVm::retryLoad,
-                            )
+                        AnimatedContent(
+                            targetState = state.selectedTab,
+                            transitionSpec = {
+                                fadeIn(SakutaMotion.standardTween()) togetherWith fadeOut(SakutaMotion.standardTween())
+                            },
+                            label = "tabTransition",
+                        ) { tab ->
+                            when (tab) {
+                                SakutaTab.HOME -> HomeScreen(
+                                    state = state,
+                                    onSelectAccountFilter = mainVm::setHomeAccountFilter,
+                                    onToggleHideBalances = mainVm::toggleHideBalances,
+                                    onStepMonth = { delta -> mainVm.setHomeDate(state.homeDate.plusMonths(delta.toLong())) },
+                                    onQuickAction = openNewOperation,
+                                    onOpenAllHistory = { mainVm.selectTab(SakutaTab.HISTORY) },
+                                    onCreateFirstAccount = { name, kind, openingRaw, date ->
+                                        mainVm.createAccount(name, kind, openingRaw, date, makePrimary = true)
+                                    },
+                                    onOpenSummaryHistory = mainVm::openHistoryFromSummary,
+                                    onOpenOperation = { opId ->
+                                        editorVm.openForEdit(opId)
+                                        overlay = OverlayRoute.EDITOR
+                                    },
+                                    onRetryLoad = mainVm::retryLoad,
+                                )
 
-                            SakutaTab.HISTORY -> HistoryScreen(
-                                state = state,
-                                listState = historyListState,
-                                onUpdateFilter = mainVm::updateHistoryFilter,
-                                onResetFilter = mainVm::resetHistoryFilter,
-                                onOpenOperation = { opId ->
-                                    editorVm.openForEdit(opId)
-                                    overlay = OverlayRoute.EDITOR
-                                },
-                            )
+                                SakutaTab.HISTORY -> HistoryScreen(
+                                    state = state,
+                                    listState = historyListState,
+                                    onUpdateFilter = mainVm::updateHistoryFilter,
+                                    onResetFilter = mainVm::resetHistoryFilter,
+                                    onOpenOperation = { opId ->
+                                        editorVm.openForEdit(opId)
+                                        overlay = OverlayRoute.EDITOR
+                                    },
+                                )
 
-                            SakutaTab.ACCOUNTS -> AccountsScreen(
-                                state = state,
-                                onCreateAccount = { name, kind, openingRaw, date ->
-                                    mainVm.createAccount(name, kind, openingRaw, date)
-                                },
-                                onRenameAccount = mainVm::renameAccount,
-                                onToggleHidden = mainVm::toggleAccountHidden,
-                                onSetPrimary = mainVm::setPrimaryAccount,
-                                onArchiveOrDelete = mainVm::archiveOrDeleteAccount,
-                            )
+                                SakutaTab.ACCOUNTS -> AccountsScreen(
+                                    state = state,
+                                    onCreateAccount = { name, kind, openingRaw, date ->
+                                        mainVm.createAccount(name, kind, openingRaw, date)
+                                    },
+                                    onRenameAccount = mainVm::renameAccount,
+                                    onToggleHidden = mainVm::toggleAccountHidden,
+                                    onSetPrimary = mainVm::setPrimaryAccount,
+                                    onArchiveOrDelete = mainVm::archiveOrDeleteAccount,
+                                )
+
+                                SakutaTab.ANALYTICS -> AnalyticsScreen(
+                                    state = state,
+                                    onSelectPeriod = mainVm::setAnalyticsPeriod,
+                                    onStepPeriod = mainVm::stepAnalyticsPeriod,
+                                    onOpenCategoryHistory = { fromDate, toDate, catFilter ->
+                                        mainVm.openHistoryForPeriod(
+                                            fromDate = fromDate,
+                                            toDate = toDate,
+                                            kinds = setOf(OperationKind.EXPENSE, OperationKind.FEE, OperationKind.REFUND),
+                                            categoryFilter = catFilter,
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
 
-                // iOS-style floating monochrome pill navigation bar with centered "+" button.
-                IosFloatingNavBar(
-                    selectedTab = state.selectedTab,
-                    showAddButton = !state.needsOnboarding && state.snapshot != null,
-                    onSelectTab = mainVm::selectTab,
-                    onAddClick = { openNewOperation(OperationKind.EXPENSE) },
-                    onSettingsClick = { overlay = OverlayRoute.SETTINGS },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                )
+                // Hide floating Liquid Glass nav bar cleanly when keyboard is open (e.g. searching in History).
+                if (!imeVisible) {
+                    LiquidGlassBottomNavBar(
+                        selectedTab = state.selectedTab,
+                        showAddButton = !state.needsOnboarding && state.snapshot != null,
+                        onSelectTab = mainVm::selectTab,
+                        onAddClick = { openNewOperation(OperationKind.EXPENSE) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = SakutaSpacing.navEdgePadding, vertical = 10.dp),
+                    )
+                }
             }
         }
     }
@@ -289,98 +336,200 @@ private fun SakutaRoot(
 }
 
 @Composable
-private fun IosFloatingNavBar(
-    selectedTab: SakutaTab,
-    showAddButton: Boolean,
-    onSelectTab: (SakutaTab) -> Unit,
-    onAddClick: () -> Unit,
-    onSettingsClick: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun SakutaCompactTopBar(
+    title: String,
+    onOpenSettings: () -> Unit,
 ) {
-    val semantic = LocalSakutaColors.current
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(34.dp),
-        color = semantic.navPillBackground,
-        border = BorderStroke(1.dp, semantic.cardBorder),
+    val palette = LocalSakutaPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.background)
+            .statusBarsPadding()
+            .padding(horizontal = SakutaSpacing.lg, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = palette.primaryText,
+        )
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+                .size(44.dp)
+                .clip(CircleShape)
+                .pressScaleClickable { onOpenSettings() },
+            contentAlignment = Alignment.Center,
         ) {
-            IosNavPillItem(
-                label = "Главная",
-                selected = selectedTab == SakutaTab.HOME,
-                onClick = { onSelectTab(SakutaTab.HOME) },
-                modifier = Modifier.weight(1f),
-            )
-            IosNavPillItem(
-                label = "История",
-                selected = selectedTab == SakutaTab.HISTORY,
-                onClick = { onSelectTab(SakutaTab.HISTORY) },
-                modifier = Modifier.weight(1f),
-            )
-            if (showAddButton) {
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
-                        .semantics { contentDescription = "Добавить операцию" }
-                        .clickable(onClick = onAddClick),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "+",
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                }
-            }
-            IosNavPillItem(
-                label = "Счета",
-                selected = selectedTab == SakutaTab.ACCOUNTS,
-                onClick = { onSelectTab(SakutaTab.ACCOUNTS) },
-                modifier = Modifier.weight(1f),
-            )
-            IosNavPillItem(
-                label = "Опции",
-                selected = false,
-                onClick = onSettingsClick,
-                modifier = Modifier.weight(1f),
+            Icon(
+                imageVector = SakutaIcons.Settings,
+                contentDescription = "Настройки",
+                tint = palette.primaryText,
+                modifier = Modifier.size(22.dp),
             )
         }
     }
 }
 
+/**
+ * Floating iOS Liquid Glass capsule bottom navigation:
+ * Главная | История | (+) | Счета | Аналитика
+ *
+ * - Smooth spring-animated active pill indicator.
+ * - Guaranteed visual gap between active pill and centered "+" button (never touches white-on-white!).
+ * - Minimalist vector icons above 11sp Medium labels.
+ */
 @Composable
-private fun IosNavPillItem(
+private fun LiquidGlassBottomNavBar(
+    selectedTab: SakutaTab,
+    showAddButton: Boolean,
+    onSelectTab: (SakutaTab) -> Unit,
+    onAddClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalSakutaPalette.current
+    val animationsEnabled = rememberAnimationsEnabled()
+
+    // 5 slots: [0: Home, 1: History, 2: Plus, 3: Accounts, 4: Analytics]
+    val activeSlotIndex = when (selectedTab) {
+        SakutaTab.HOME -> 0
+        SakutaTab.HISTORY -> 1
+        SakutaTab.ACCOUNTS -> 3
+        SakutaTab.ANALYTICS -> 4
+    }
+
+    LiquidGlassSurface(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = SakutaRadii.navCapsule,
+        intensity = GlassIntensity.PROMINENT,
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+        ) {
+            val slotWidth = maxWidth / 5f
+            // Horizontal inset inside each slot guarantees a clean gap from the central "+" button!
+            val pillHorizontalInset = 4.dp
+            val pillWidth = (slotWidth - pillHorizontalInset * 2).coerceAtLeast(36.dp)
+            val targetOffset = slotWidth * activeSlotIndex + pillHorizontalInset
+            val indicatorOffset by animateDpAsState(
+                targetValue = targetOffset,
+                animationSpec = if (animationsEnabled) SakutaMotion.tabSpring() else androidx.compose.animation.core.snap(),
+                label = "navPillOffset",
+            )
+
+            // Animated floating active light capsule behind the selected tab
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(pillWidth)
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(palette.primaryAccent),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NavSlotItem(
+                    icon = SakutaIcons.House,
+                    label = "Главная",
+                    selected = selectedTab == SakutaTab.HOME,
+                    onClick = { onSelectTab(SakutaTab.HOME) },
+                    modifier = Modifier.weight(1f),
+                )
+                NavSlotItem(
+                    icon = SakutaIcons.History,
+                    label = "История",
+                    selected = selectedTab == SakutaTab.HISTORY,
+                    onClick = { onSelectTab(SakutaTab.HISTORY) },
+                    modifier = Modifier.weight(1f),
+                )
+
+                // Centered elevated "+" button with clean visual separation
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (showAddButton) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .shadow(
+                                    elevation = 8.dp,
+                                    shape = CircleShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.55f),
+                                    spotColor = Color.Black.copy(alpha = 0.65f),
+                                )
+                                .clip(CircleShape)
+                                .background(palette.primaryAccent)
+                                .semantics { contentDescription = "Добавить операцию" }
+                                .pressScaleClickable(scaleOnPress = 0.94f) { onAddClick() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = SakutaIcons.Plus,
+                                contentDescription = null,
+                                tint = palette.onPrimaryAccent,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+                }
+
+                NavSlotItem(
+                    icon = SakutaIcons.Wallet,
+                    label = "Счета",
+                    selected = selectedTab == SakutaTab.ACCOUNTS,
+                    onClick = { onSelectTab(SakutaTab.ACCOUNTS) },
+                    modifier = Modifier.weight(1f),
+                )
+                NavSlotItem(
+                    icon = SakutaIcons.Chart,
+                    label = "Аналитика",
+                    selected = selectedTab == SakutaTab.ANALYTICS,
+                    onClick = { onSelectTab(SakutaTab.ANALYTICS) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavSlotItem(
+    icon: ImageVector,
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent
-    val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-    Box(
+    val palette = LocalSakutaPalette.current
+    val tint = if (selected) palette.onPrimaryAccent else palette.secondaryText
+    Column(
         modifier = modifier
-            .heightIn(min = 48.dp)
+            .height(52.dp)
             .clip(RoundedCornerShape(24.dp))
-            .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
+            .pressScaleClickable(scaleOnPress = 0.96f) { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = fg,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
