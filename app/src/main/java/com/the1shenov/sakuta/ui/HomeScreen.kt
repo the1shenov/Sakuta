@@ -272,8 +272,8 @@ private fun IosHeroBalanceCard(
                                 val masking = targetState == SakutaFormatters.MASKED_AMOUNT ||
                                     initialState == SakutaFormatters.MASKED_AMOUNT
                                 if (animationsEnabled && !masking) {
-                                    fadeIn(tween(SakutaMotion.QUICK_MS)) togetherWith
-                                        fadeOut(tween(SakutaMotion.QUICK_MS))
+                                    fadeIn(tween(SakutaMotion.FAST_MS)) togetherWith
+                                        fadeOut(tween(SakutaMotion.FAST_MS))
                                 } else {
                                     EnterTransition.None togetherWith ExitTransition.None
                                 }
