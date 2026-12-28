@@ -137,8 +137,9 @@ private fun SakutaRoot(
     }
 
     val closeEditorExplicitly: () -> Unit = {
-        editorVm.onExplicitClose()
-        overlay = OverlayRoute.NONE
+        editorVm.onExplicitClose {
+            overlay = OverlayRoute.NONE
+        }
     }
 
     BackHandler(enabled = overlay != OverlayRoute.NONE) {
@@ -149,7 +150,7 @@ private fun SakutaRoot(
         }
     }
 
-    LaunchedEffect(overlay, state.activeAccounts) {
+    LaunchedEffect(overlay) {
         mainVm.refreshToday()
         if (overlay == OverlayRoute.EDITOR) {
             val defaultAcc = state.resolveDefaultAccountIdForNewOperation()

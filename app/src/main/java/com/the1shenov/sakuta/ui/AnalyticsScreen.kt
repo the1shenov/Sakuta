@@ -51,9 +51,16 @@ fun AnalyticsScreen(
     onOpenCategoryHistory: (java.time.LocalDate, java.time.LocalDate, CategoryFilter) -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
-    val analytics = runCatching { SakutaViewModel.computeAnalyticsSummary(state) }.getOrNull()
+    val analyticsResult = runCatching { SakutaViewModel.computeAnalyticsSummary(state) }
     val hidden = state.hideBalances
 
+    if (analyticsResult.isFailure) {
+        Box(modifier = Modifier.fillMaxSize().padding(SakutaSpacing.lg)) {
+            Text("Ошибка расчёта аналитики", style = MaterialTheme.typography.bodyLarge, color = palette.primaryText)
+        }
+        return
+    }
+    val analytics = analyticsResult.getOrNull()
     if (analytics == null) {
         Box(modifier = Modifier.fillMaxSize().padding(SakutaSpacing.lg)) {
             Text("Нет данных для аналитики", style = MaterialTheme.typography.bodyLarge, color = palette.secondaryText)

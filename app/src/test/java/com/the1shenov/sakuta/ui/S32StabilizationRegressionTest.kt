@@ -17,6 +17,7 @@ import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -389,4 +390,166 @@ class S32StabilizationRegressionTest {
         assertFalse(maskedTb.contains("199"))
         assertFalse(maskedTb.contains("999"))
     }
+
+    @Test
+    fun p1_openRace_restoreIfNeededDoesNotInterfereWithInFlightOpenNew() {
+        val stdDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(stdDispatcher)
+        try {
+            runTest(stdDispatcher) {
+                val today = LocalDate.of(2026, 4, 10)
+                val gen = repo.getDatasetMeta().generation
+                repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+                repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, openingMinor = 50_000L, openingOn = LocalDate.of(2026, 4, 1)), gen)
+
+                val vm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
+                // Start openNew without running queued coroutines yet -> must synchronously enter LOADING.
+                vm.openNew(defaultAccountId = "cash", initialKind = OperationKind.INCOME)
+                assertEquals(EditorLoadPhase.LOADING, vm.state.value.loadPhase)
+                assertFalse(vm.state.value.isReady)
+
+                // Simulate LaunchedEffect calling restoreIfNeeded while openNew is still in flight.
+                vm.restoreIfNeeded(defaultAccountId = "mbank")
+                advanceUntilIdle()
+
+                assertEquals(EditorLoadPhase.READY, vm.state.value.loadPhase)
+                assertEquals(OperationKind.INCOME, vm.state.value.kind)
+                assertEquals("cash", vm.state.value.accountId)
+                assertNull(vm.state.value.pendingDraftConflict)
+            }
+        } finally {
+            Dispatchers.setMain(testDispatcher)
+        }
+    }
+
+    @Test
+    fun p1_explicitClose_keepsFormOpenWhenDraftSaveFails() = runTest(testDispatcher) {
+        val today = LocalDate.of(2026, 4, 10)
+        val gen = repo.getDatasetMeta().generation
+        repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+
+        val vm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
+        vm.openNew("mbank", OperationKind.EXPENSE)
+        advanceUntilIdle()
+        vm.onAmountChange("350")
+        vm.onNoteChange("Важная заметка")
+        advanceUntilIdle()
+
+        // Advance dataset generation in DB so DraftStore.saveDraft returns false (simulates persistence failure).
+        db.openHelper.writableDatabase.execSQL("UPDATE dataset_meta SET generation = generation + 1")
+
+        var closed = false
+        vm.onExplicitClose { closed = true }
+        advanceUntilIdle()
+
+        // Editor must stay open with user's data intact and an explicit error message.
+        assertFalse(closed)
+        assertTrue(vm.state.value.draftSaveFailedOnClose)
+        assertEquals("350", vm.state.value.amountRaw)
+        assertEquals("Важная заметка", vm.state.value.note)
+        assertNotNull(vm.state.value.error)
+
+        // Second explicit close lets user exit instead of being trapped.
+        vm.onExplicitClose { closed = true }
+        advanceUntilIdle()
+        assertTrue(closed)
+    }
+
+    @Test
+    fun p1_refundError_neverLeaksRawAmountsEvenWhenBalancesHidden() = runTest(testDispatcher) {
+        val today = LocalDate.of(2026, 4, 10)
+        val gen = repo.getDatasetMeta().generation
+        repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+        repo.recordExpense("p1", "p1", accountId = "mbank", amountMinor = 50_000L, occurredOn = today, expectedGeneration = gen)
+
+        val prefs = InMemoryUiPreferences().apply { setBalanceHidden(true) }
+        val mainVm = SakutaViewModel(repo, prefs) { today }
+        advanceUntilIdle()
+        assertTrue(mainVm.uiState.value.hideBalances)
+
+        mainVm.createRefund(
+            originalPurchaseId = "p1",
+            amountRaw = "750",
+            occurredOn = today,
+            note = "Возврат",
+        )
+        advanceUntilIdle()
+
+        val err = mainVm.uiState.value.actionError
+        assertNotNull(err)
+        assertFalse("Error must not leak purchase minor units: $err", err!!.contains("50000"))
+        assertFalse("Error must not leak refund minor units: $err", err.contains("75000"))
+        assertFalse("Error must not contain numeric digits when masked: $err", err.any { it.isDigit() })
+    }
+
+    @Test
+    fun p2_p3_zeroFee_categoryReset_thirdFractionDigit_accountOnlyDraft_andNeutralTransferTalkBack() =
+        runTest(testDispatcher) {
+            val today = LocalDate.of(2026, 4, 10)
+            val gen = repo.getDatasetMeta().generation
+            repo.createAccount("c_mbank", Account("mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true), gen)
+            repo.createAccount("c_cash", Account("cash", "Наличные", AccountKind.CASH, openingMinor = 50_000L, openingOn = LocalDate.of(2026, 4, 1)), gen)
+            repo.createCategory("cat_food", Category("food", "Продукты", CategoryKind.EXPENSE), gen)
+
+            // 1. Keypad no longer silently drops 3rd fraction digit; MoneyParser rejects it explicitly.
+            val typed = AmountInputEditor.applyKey(AmountInputValue("17,00", 5, 5), "1")
+            assertEquals("17,001", typed.text)
+            assertEquals(
+                AmountParseResult.Invalid(AmountParseError.TOO_MANY_FRACTION_DIGITS),
+                AmountInputEditor.validateForSubmit(typed.text),
+            )
+            assertNotNull(AmountInputEditor.validateLiveHint(typed.text))
+
+            // 2. Switching EXPENSE -> INCOME clears incompatible categoryId.
+            val vm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
+            vm.openNew("mbank", OperationKind.EXPENSE)
+            advanceUntilIdle()
+            vm.onCategoryChange("food")
+            assertEquals("food", vm.state.value.categoryId)
+            vm.onKindChange(OperationKind.INCOME)
+            assertNull(vm.state.value.categoryId)
+
+            // 3. Zero fee on transfer ("0,00") is normalized and commits cleanly.
+            vm.onKindChange(OperationKind.TRANSFER)
+            vm.onAmountChange("100")
+            vm.onTargetAccountChange("cash")
+            vm.onFeeChange("0,00")
+            vm.submit()
+            advanceUntilIdle()
+            assertNotNull(vm.state.value.savedOperationId)
+            assertNull(vm.state.value.error)
+
+            // 4. Changing only account A -> B, closing explicitly, then opening INCOME on B shows conflict dialog.
+            vm.openNew("mbank", OperationKind.EXPENSE)
+            advanceUntilIdle()
+            vm.onAccountChange("cash")
+            advanceUntilIdle()
+            var closed = false
+            vm.onExplicitClose { closed = true }
+            advanceUntilIdle()
+            assertTrue(closed)
+
+            vm.openNew("cash", OperationKind.INCOME)
+            advanceUntilIdle()
+            assertNotNull(vm.state.value.pendingDraftConflict)
+            vm.discardConflictingDraftAndStartNew()
+            advanceUntilIdle()
+            vm.onExplicitClose()
+            advanceUntilIdle()
+
+            // 5. TalkBack for neutral transfer does not announce a leading "+".
+            val snap = repo.readLedgerSnapshot()
+            val transferOp = snap.operations.first { it.kind == OperationKind.TRANSFER }
+            val neutralRow = OperationRowUi(
+                operation = transferOp,
+                postings = snap.postings.filter { it.operationId == transferOp.id },
+                primaryAmountMinor = 10_000L,
+                isNeutralTransfer = true,
+                accountLabel = "MBANK → Наличные",
+                categoryName = null,
+            )
+            val tb = SakutaFormatters.operationTalkBackDescription(neutralRow, hideBalances = false)
+            assertFalse("Neutral transfer TalkBack must not announce +: $tb", tb.contains("+100"))
+            assertTrue(tb.contains("100,00 сом"))
+        }
 }

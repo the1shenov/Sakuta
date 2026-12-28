@@ -1,6 +1,6 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-28 (этап **S3.2 — Stabilization & Permanent Personal Release**, ветка `s3.1/ui-polish`, PR #5, версия `0.0.3` / `versionCode = 3`)
+Последнее обновление: 2026-12-29 (этап **S3.2 — Stabilization & Permanent Personal Release**, ветка `s3.1/ui-polish`, PR #5, версия `0.0.4` / `versionCode = 4`, правки по аудиту GPT-6.3 Astra)
 
 ## 1. Цель этапа S3.2
 Закрыть дефекты аудита S3.1 (TD-03, TD-04/12, TD-05, TD-06, TD-09), заменить иконку приложения на адаптивный векторный знак Sakuta (обычная, круглая, monochrome), наладить постоянную подпись личного **Release**-пакета `com.the1shenov.sakuta` (без `.debug`) и подготовить проверенную пару APK **A → B** для обновления поверх без потери данных на Redmi Note 14 Pro 4G.

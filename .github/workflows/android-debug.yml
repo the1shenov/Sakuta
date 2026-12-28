@@ -70,7 +70,7 @@ jobs:
             echo "ERROR: Unexpected debug applicationId: $APP_ID" >&2
             exit 1
           fi
-          PERMS="$("$APKANALYZER" manifest permissions "$APK" || true)"
+          PERMS="$("$APKANALYZER" manifest permissions "$APK")"
           echo "$PERMS"
           if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
             echo "ERROR: INTERNET permission must not be present" >&2
@@ -100,7 +100,7 @@ jobs:
             echo "ERROR: Release APK must have debuggable=false, got: $DEBUGGABLE" >&2
             exit 1
           fi
-          PERMS="$("$APKANALYZER" manifest permissions "$RAW_APK" || true)"
+          PERMS="$("$APKANALYZER" manifest permissions "$RAW_APK")"
           if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
             echo "ERROR: INTERNET permission must not be present in release APK" >&2
             exit 1

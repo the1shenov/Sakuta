@@ -631,7 +631,16 @@ fun OperationEditorScreen(
     state.pendingDraftConflict?.let { conflict ->
         val existingLabel = SakutaFormatters.operationKindLabel(conflict.existingKind)
         val requestedLabel = SakutaFormatters.operationKindLabel(conflict.requestedKind)
+        val existingAccName = conflict.existingDraft.accountId?.let { id ->
+            accounts.firstOrNull { it.id == id }?.name
+        }
+        val requestedAccName = conflict.requestedAccountId?.let { id ->
+            accounts.firstOrNull { it.id == id }?.name
+        }
         val detailParts = buildList {
+            if (existingAccName != null) {
+                add("счёт $existingAccName")
+            }
             if (conflict.existingDraft.amountRaw.isNotBlank()) {
                 add(if (hideBalances) "сумма скрыта" else "${conflict.existingDraft.amountRaw} сом")
             }
@@ -640,12 +649,17 @@ fun OperationEditorScreen(
             }
         }
         val detailsSuffix = if (detailParts.isNotEmpty()) " (${detailParts.joinToString(", ")})" else ""
+        val requestedAccSuffix = if (requestedAccName != null && requestedAccName != existingAccName) {
+            " со счёта «$requestedAccName»"
+        } else {
+            ""
+        }
         AlertDialog(
             onDismissRequest = onClose,
             title = { Text("Незавершённый черновик") },
             text = {
                 Text(
-                    "Сохранён черновик: $existingLabel$detailsSuffix. Продолжить его или начать новую операцию «$requestedLabel»?",
+                    "Сохранён черновик: $existingLabel$detailsSuffix. Продолжить его или начать новую операцию «$requestedLabel»$requestedAccSuffix?",
                 )
             },
             confirmButton = {

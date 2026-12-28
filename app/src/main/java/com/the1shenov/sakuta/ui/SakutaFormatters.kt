@@ -107,7 +107,11 @@ object SakutaFormatters {
      */
     fun operationTalkBackDescription(row: OperationRowUi, hideBalances: Boolean = false): String {
         val kind = operationKindLabel(row.operation.kind)
-        val amount = if (hideBalances) "сумма скрыта" else formatSignedKgs(row.primaryAmountMinor)
+        val amount = when {
+            hideBalances -> "сумма скрыта"
+            row.isNeutralTransfer -> MoneyParser.formatKgs(kotlin.math.abs(row.primaryAmountMinor))
+            else -> formatSignedKgs(row.primaryAmountMinor)
+        }
         val cat = row.categoryName ?: "Без категории"
         val date = formatShortDate(row.operation.occurredOn)
         val notePart = if (row.operation.note.isNotBlank()) ", ${row.operation.note}" else ""

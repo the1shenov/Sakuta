@@ -18,6 +18,8 @@ data class AmountInputValue(
  */
 object AmountInputEditor {
 
+    private const val MAX_INPUT_LENGTH = 24
+
     fun applyKey(current: AmountInputValue, key: String): AmountInputValue {
         val text = current.text
         val start = current.selectionStart.coerceIn(0, text.length)
@@ -60,13 +62,8 @@ object AmountInputEditor {
         }
 
         if (key.length == 1 && key[0] in '0'..'9') {
-            val sepInPrefix = prefix.indexOfFirst { it == ',' || it == '.' }
-            if (sepInPrefix >= 0) {
-                val existingFracAfterPrefix = prefix.length - sepInPrefix - 1
-                val existingFracInSuffix = suffix.takeWhile { it in '0'..'9' }.length
-                if (existingFracAfterPrefix + existingFracInSuffix >= 2) {
-                    return current
-                }
+            if (text.length - (maxSel - minSel) >= MAX_INPUT_LENGTH) {
+                return current
             }
             val next = "$prefix$key$suffix"
             val cursor = prefix.length + 1

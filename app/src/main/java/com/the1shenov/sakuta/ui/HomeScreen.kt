@@ -129,6 +129,14 @@ fun HomeScreen(
             } ?: return
 
             val visibleAccounts = state.activeAccounts.filter { !it.hiddenOnHome }
+            val selectedHiddenAccount = state.homeAccountFilterId?.let { id ->
+                state.activeAccounts.firstOrNull { it.id == id && it.hiddenOnHome }
+            }
+            val heroAccounts = if (selectedHiddenAccount != null) {
+                visibleAccounts + selectedHiddenAccount
+            } else {
+                visibleAccounts
+            }
             val hidden = state.hideBalances
 
             LazyColumn(
@@ -146,7 +154,7 @@ fun HomeScreen(
                         HomeSection.BALANCE -> item(key = "sec_balance") {
                             IosHeroBalanceCard(
                                 homeDate = state.homeDate,
-                                visibleAccounts = visibleAccounts,
+                                visibleAccounts = heroAccounts,
                                 selectedAccountId = state.homeAccountFilterId,
                                 summary = summary,
                                 hideBalances = hidden,
@@ -239,7 +247,7 @@ private fun IosHeroBalanceCard(
                 }
                 items(visibleAccounts, key = { it.id }) { acc ->
                     HeroPillChip(
-                        label = acc.name,
+                        label = if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name,
                         selected = selectedAccountId == acc.id,
                         onClick = { onSelectAccountFilter(acc.id) },
                     )

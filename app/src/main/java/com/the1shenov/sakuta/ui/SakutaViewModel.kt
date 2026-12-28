@@ -559,7 +559,7 @@ class SakutaViewModel(
             }.onSuccess {
                 _uiState.update { it.copy(actionError = null, actionMessage = "Возврат добавлен") }
             }.onFailure { e ->
-                val msg = if (e is LedgerDomainException) e.message else "Не удалось добавить возврат"
+                val msg = sanitizeRefundErrorMessage(e, hideBalances = _uiState.value.hideBalances)
                 _uiState.update { it.copy(actionError = msg) }
             }
         }
@@ -621,6 +621,17 @@ class SakutaViewModel(
     }
 
     companion object {
+        internal fun sanitizeRefundErrorMessage(e: Throwable, hideBalances: Boolean): String {
+            if (e !is LedgerDomainException) return "Не удалось добавить возврат"
+            val raw = e.message.orEmpty()
+            if (raw.contains("Сумма возвратов", ignoreCase = true) && raw.contains("превышает", ignoreCase = true)) {
+                return "Сумма возвратов превышает сумму покупки"
+            }
+            if (hideBalances && raw.any { it.isDigit() }) {
+                return "Не удалось оформить возврат"
+            }
+            return raw.ifBlank { "Не удалось добавить возврат" }
+        }
         fun computeHomeSummary(state: SakutaUiState): HomeUiSummary? {
             val snap = state.snapshot ?: return null
             val activeAccounts = snap.accounts.filter { !it.archived }
