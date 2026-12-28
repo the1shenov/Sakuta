@@ -586,7 +586,9 @@ class OperationEditorViewModel(
     }
 
     private fun updateField(transform: (OperationEditorState) -> OperationEditorState) {
-        _state.update(transform)
+        _state.update { current ->
+            transform(current).copy(draftSaveFailedOnClose = false)
+        }
         val current = _state.value
         if (!current.isEditMode && current.draftId != null && !current.isSaving) {
             val draftSnapshot = current.toDraftEntity() ?: return

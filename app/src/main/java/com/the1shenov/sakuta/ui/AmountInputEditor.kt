@@ -18,7 +18,7 @@ data class AmountInputValue(
  */
 object AmountInputEditor {
 
-    private const val MAX_INPUT_LENGTH = 24
+    private const val MAX_INPUT_LENGTH = 64
 
     fun applyKey(current: AmountInputValue, key: String): AmountInputValue {
         val text = current.text

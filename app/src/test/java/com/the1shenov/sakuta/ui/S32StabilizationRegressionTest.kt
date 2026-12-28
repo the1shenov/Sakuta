@@ -5,6 +5,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.the1shenov.sakuta.data.DraftStore
+import com.the1shenov.sakuta.data.InMemoryUiPreferences
 import com.the1shenov.sakuta.data.LedgerRepository
 import com.the1shenov.sakuta.data.SakutaDatabase
 import com.the1shenov.sakuta.domain.Account
@@ -436,7 +437,7 @@ class S32StabilizationRegressionTest {
         advanceUntilIdle()
 
         // Advance dataset generation in DB so DraftStore.saveDraft returns false (simulates persistence failure).
-        db.openHelper.writableDatabase.execSQL("UPDATE dataset_meta SET generation = generation + 1")
+        db.openHelper.writableDatabase.execSQL("UPDATE datasets SET generation = generation + 1")
 
         var closed = false
         vm.onExplicitClose { closed = true }
@@ -449,7 +450,16 @@ class S32StabilizationRegressionTest {
         assertEquals("Важная заметка", vm.state.value.note)
         assertNotNull(vm.state.value.error)
 
-        // Second explicit close lets user exit instead of being trapped.
+        // Editing any field after failure resets draftSaveFailedOnClose so next close retries save.
+        vm.onNoteChange("Важная заметка 2")
+        advanceUntilIdle()
+        assertFalse(vm.state.value.draftSaveFailedOnClose)
+        vm.onExplicitClose { closed = true }
+        advanceUntilIdle()
+        assertFalse(closed)
+        assertTrue(vm.state.value.draftSaveFailedOnClose)
+
+        // Second explicit close without further edits lets user exit instead of being trapped.
         vm.onExplicitClose { closed = true }
         advanceUntilIdle()
         assertTrue(closed)
