@@ -91,8 +91,8 @@ class MainActivity : ComponentActivity() {
                 @Suppress("DEPRECATION")
                 info.versionCode.toLong()
             }
-            "${info.versionName ?: "0.0.2"} ($code)"
-        }.getOrDefault("0.0.2")
+            "${info.versionName ?: "unknown"} ($code)"
+        }.getOrDefault("unknown")
 
         setContent {
             val mainVm: SakutaViewModel = viewModel(
@@ -131,23 +131,28 @@ private fun SakutaRoot(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val openNewOperation: (OperationKind) -> Unit = { initialKind ->
-        val defaultAcc = state.settings.primaryAccountId
-            ?.takeIf { id -> state.activeAccounts.any { it.id == id } }
-            ?: state.activeAccounts.firstOrNull()?.id
+        val defaultAcc = state.resolveDefaultAccountIdForNewOperation()
         editorVm.openNew(defaultAcc, initialKind)
         overlay = OverlayRoute.EDITOR
     }
 
-    BackHandler(enabled = overlay != OverlayRoute.NONE) {
+    val closeEditorExplicitly: () -> Unit = {
+        editorVm.onExplicitClose()
         overlay = OverlayRoute.NONE
+    }
+
+    BackHandler(enabled = overlay != OverlayRoute.NONE) {
+        if (overlay == OverlayRoute.EDITOR) {
+            closeEditorExplicitly()
+        } else {
+            overlay = OverlayRoute.NONE
+        }
     }
 
     LaunchedEffect(overlay, state.activeAccounts) {
         mainVm.refreshToday()
         if (overlay == OverlayRoute.EDITOR) {
-            val defaultAcc = state.settings.primaryAccountId
-                ?.takeIf { id -> state.activeAccounts.any { it.id == id } }
-                ?: state.activeAccounts.firstOrNull()?.id
+            val defaultAcc = state.resolveDefaultAccountIdForNewOperation()
             editorVm.restoreIfNeeded(defaultAcc)
         }
     }
@@ -184,7 +189,8 @@ private fun SakutaRoot(
                 categories = state.snapshot?.categories.orEmpty(),
                 today = state.homeDate,
                 hideBalances = state.hideBalances,
-                onClose = { overlay = OverlayRoute.NONE },
+                onClose = closeEditorExplicitly,
+                onAfterSaveClose = { overlay = OverlayRoute.NONE },
                 onKindChange = editorVm::onKindChange,
                 onAmountChange = editorVm::onAmountChange,
                 onAccountChange = editorVm::onAccountChange,
@@ -195,6 +201,8 @@ private fun SakutaRoot(
                 onFeeChange = editorVm::onFeeChange,
                 onSubmit = editorVm::submit,
                 onReloadConflict = editorVm::reloadForEditAfterConflict,
+                onResumeDraftConflict = editorVm::resumeConflictingDraft,
+                onDiscardDraftConflict = editorVm::discardConflictingDraftAndStartNew,
                 onCancelOperation = editorVm::cancelEditingOperation,
                 onCreateRefund = mainVm::createRefund,
             )
@@ -240,7 +248,7 @@ private fun SakutaRoot(
                                     state = state,
                                     onSelectAccountFilter = mainVm::setHomeAccountFilter,
                                     onToggleHideBalances = mainVm::toggleHideBalances,
-                                    onStepMonth = { delta -> mainVm.setHomeDate(state.homeDate.plusMonths(delta.toLong())) },
+                                    onStepMonth = { delta -> mainVm.stepHomeSummaryMonth(delta.toLong()) },
                                     onQuickAction = openNewOperation,
                                     onOpenAllHistory = { mainVm.selectTab(SakutaTab.HISTORY) },
                                     onCreateFirstAccount = { name, kind, openingRaw, date ->
@@ -280,6 +288,7 @@ private fun SakutaRoot(
                                     state = state,
                                     onSelectPeriod = mainVm::setAnalyticsPeriod,
                                     onStepPeriod = mainVm::stepAnalyticsPeriod,
+                                    onSelectAccountFilter = mainVm::setHomeAccountFilter,
                                     onOpenCategoryHistory = { fromDate, toDate, catFilter ->
                                         mainVm.openHistoryForPeriod(
                                             fromDate = fromDate,

@@ -62,6 +62,8 @@ data class AnalyticsSummaryUi(
     val periodLabel: String,
     val fromDate: LocalDate,
     val toDate: LocalDate,
+    val filteredAccountId: String?,
+    val filteredAccountName: String?,
     val summary: PeriodSummary,
     val operationCount: Int,
     val averageExpenseMinor: Long,
@@ -120,7 +122,10 @@ data class SakutaUiState(
     val actionMessage: String? = null,
     val snapshot: LedgerSnapshot? = null,
     val selectedTab: SakutaTab = SakutaTab.HOME,
+    /** Balance "as of" date (never mutated by month-summary arrows — TD-06). */
     val homeDate: LocalDate = LocalDate.now(LedgerConstants.BISHKEK_ZONE),
+    /** Independent month for the «За месяц» summary card on Home (TD-06). */
+    val homeSummaryMonth: YearMonth = YearMonth.from(homeDate),
     val homeAccountFilterId: String? = null,
     val historyFilter: HistoryFilter = HistoryFilter(),
     /** Eye-icon privacy toggle persisted across app restarts. */
@@ -138,6 +143,23 @@ data class SakutaUiState(
 
     val settings: AppSettings
         get() = snapshot?.settings ?: AppSettings.DEFAULT
+
+    /**
+     * Resolves default account for a new operation opened from Home:
+     * 1. Selected active account filter on Home (source account for transfers).
+     * 2. Primary active account when «Все счета» is selected.
+     * 3. First visible active account, or first active account if all are hidden.
+     * Never selects archived accounts; returns null when no active accounts exist.
+     */
+    fun resolveDefaultAccountIdForNewOperation(): String? {
+        val active = activeAccounts
+        if (active.isEmpty()) return null
+        val selected = homeAccountFilterId?.takeIf { id -> active.any { it.id == id } }
+        if (selected != null) return selected
+        val primary = settings.primaryAccountId?.takeIf { id -> active.any { it.id == id } }
+        if (primary != null) return primary
+        return active.firstOrNull { !it.hiddenOnHome }?.id ?: active.first().id
+    }
 }
 
 class SakutaViewModel(
@@ -147,11 +169,14 @@ class SakutaViewModel(
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        SakutaUiState(
-            homeDate = todayProvider(),
-            analyticsAnchorDate = todayProvider(),
-            hideBalances = uiPreferences.isBalanceHidden(),
-        ),
+        todayProvider().let { today ->
+            SakutaUiState(
+                homeDate = today,
+                homeSummaryMonth = YearMonth.from(today),
+                analyticsAnchorDate = today,
+                hideBalances = uiPreferences.isBalanceHidden(),
+            )
+        },
     )
     val uiState: StateFlow<SakutaUiState> = _uiState.asStateFlow()
 
@@ -212,6 +237,17 @@ class SakutaViewModel(
         _uiState.update { it.copy(homeDate = date) }
     }
 
+    /** Steps ONLY the «За месяц» summary month without mutating balance date or account (TD-06). */
+    fun stepHomeSummaryMonth(deltaMonths: Long) {
+        _uiState.update { current ->
+            current.copy(homeSummaryMonth = current.homeSummaryMonth.plusMonths(deltaMonths))
+        }
+    }
+
+    fun setHomeSummaryMonth(yearMonth: YearMonth) {
+        _uiState.update { it.copy(homeSummaryMonth = yearMonth) }
+    }
+
     fun toggleHideBalances() {
         val next = !_uiState.value.hideBalances
         uiPreferences.setBalanceHidden(next)
@@ -257,7 +293,7 @@ class SakutaViewModel(
         categoryFilter: CategoryFilter = CategoryFilter.All,
     ) {
         val state = _uiState.value
-        val ym = YearMonth.from(state.homeDate)
+        val ym = state.homeSummaryMonth
         openHistoryForPeriod(
             fromDate = ym.atDay(1),
             toDate = ym.atEndOfMonth(),
@@ -631,7 +667,7 @@ class SakutaViewModel(
                 usePostedDate = false,
             )
 
-            val ym = YearMonth.from(state.homeDate)
+            val ym = state.homeSummaryMonth
             val monthSummary = LedgerCalculator.periodSummary(
                 accountsById = accountsById,
                 operationsById = opsById,
@@ -784,7 +820,10 @@ class SakutaViewModel(
             val accountsById = snap.accounts.associateBy { it.id }
             val opsById = snap.operations.associateBy { it.id }
             val categoriesById = snap.categories.associateBy { it.id }
-            val filterSet = state.homeAccountFilterId?.let { setOf(it) }
+            val filteredAccount = state.homeAccountFilterId?.let { id ->
+                snap.accounts.firstOrNull { it.id == id && !it.archived }
+            }
+            val filterSet = filteredAccount?.id?.let { setOf(it) }
 
             val periodSummary = LedgerCalculator.periodSummary(
                 accountsById = accountsById,
@@ -843,6 +882,8 @@ class SakutaViewModel(
                 periodLabel = label,
                 fromDate = fromDate,
                 toDate = toDate,
+                filteredAccountId = filteredAccount?.id,
+                filteredAccountName = filteredAccount?.name,
                 summary = periodSummary,
                 operationCount = opCount,
                 averageExpenseMinor = avgExpense,

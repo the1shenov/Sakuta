@@ -1,11 +1,14 @@
 package com.the1shenov.sakuta.ui
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,9 +23,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,12 +49,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,9 +78,10 @@ import com.the1shenov.sakuta.ui.design.SakutaRadii
 import com.the1shenov.sakuta.ui.design.SakutaSpacing
 import com.the1shenov.sakuta.ui.design.pressScaleClickable
 import com.the1shenov.sakuta.ui.design.tabular
+import kotlinx.coroutines.awaitCancellation
 import java.time.LocalDate
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun OperationEditorScreen(
     state: OperationEditorState,
@@ -75,6 +90,7 @@ fun OperationEditorScreen(
     today: LocalDate,
     hideBalances: Boolean = false,
     onClose: () -> Unit,
+    onAfterSaveClose: () -> Unit,
     onKindChange: (OperationKind) -> Unit,
     onAmountChange: (String) -> Unit,
     onAccountChange: (String) -> Unit,
@@ -85,6 +101,8 @@ fun OperationEditorScreen(
     onFeeChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onReloadConflict: () -> Unit,
+    onResumeDraftConflict: () -> Unit,
+    onDiscardDraftConflict: () -> Unit,
     onCancelOperation: () -> Unit,
     onCreateRefund: (
         originalPurchaseId: String,
@@ -96,6 +114,7 @@ fun OperationEditorScreen(
     ) -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
+    val context = LocalContext.current
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var showRefundDialog by remember { mutableStateOf(false) }
     var revealMaskedEditAmount by rememberSaveable(state.editingOperationId, hideBalances) {
@@ -103,9 +122,25 @@ fun OperationEditorScreen(
     }
     val amountMasked = state.isEditMode && hideBalances && !revealMaskedEditAmount
 
+    // Track cursor & selection for the amount BasicTextField (TD-05).
+    var amountFieldValue by remember(state.draftId, state.editingOperationId) {
+        mutableStateOf(TextFieldValue(state.amountRaw, TextRange(state.amountRaw.length)))
+    }
+    LaunchedEffect(state.amountRaw) {
+        if (amountFieldValue.text != state.amountRaw) {
+            val newLen = state.amountRaw.length
+            val start = amountFieldValue.selection.start.coerceIn(0, newLen)
+            val end = amountFieldValue.selection.end.coerceIn(0, newLen)
+            amountFieldValue = TextFieldValue(
+                text = state.amountRaw,
+                selection = if (amountFieldValue.text.isEmpty()) TextRange(newLen) else TextRange(start, end),
+            )
+        }
+    }
+
     LaunchedEffect(state.savedOperationId) {
         if (state.savedOperationId != null) {
-            onClose()
+            onAfterSaveClose()
         }
     }
 
@@ -115,20 +150,49 @@ fun OperationEditorScreen(
         else -> emptyList()
     }
 
-    val appendKey: (String) -> Unit = { key ->
-        if (!amountMasked) {
-            val cur = state.amountRaw
-            val next = when (key) {
-                "⌫" -> if (cur.isNotEmpty()) cur.dropLast(1) else ""
-                "," -> if (cur.contains(',') || cur.contains('.')) cur else if (cur.isEmpty()) "0," else "$cur,"
-                else -> {
-                    val sepIdx = cur.indexOfFirst { it == ',' || it == '.' }
-                    if (sepIdx >= 0 && cur.length - sepIdx - 1 >= 2) cur else cur + key
-                }
+    val applyKeypadKey: (String) -> Unit = { key ->
+        if (!amountMasked && state.pendingDraftConflict == null) {
+            val current = AmountInputValue(
+                text = amountFieldValue.text,
+                selectionStart = amountFieldValue.selection.start,
+                selectionEnd = amountFieldValue.selection.end,
+            )
+            val updated = AmountInputEditor.applyKey(current, key)
+            amountFieldValue = TextFieldValue(
+                text = updated.text,
+                selection = TextRange(updated.selectionStart, updated.selectionEnd),
+            )
+            if (updated.text != state.amountRaw) {
+                onAmountChange(updated.text)
             }
-            onAmountChange(next)
         }
     }
+
+    // Explicit user-initiated paste only — never reads clipboard in background (TD-05).
+    val applyExplicitPaste: () -> Unit = {
+        if (!amountMasked && state.pendingDraftConflict == null) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val rawClip = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            if (!rawClip.isNullOrBlank()) {
+                val current = AmountInputValue(
+                    text = amountFieldValue.text,
+                    selectionStart = amountFieldValue.selection.start,
+                    selectionEnd = amountFieldValue.selection.end,
+                )
+                val updated = AmountInputEditor.applyPaste(current, rawClip)
+                amountFieldValue = TextFieldValue(
+                    text = updated.text,
+                    selection = TextRange(updated.selectionStart, updated.selectionEnd),
+                )
+                if (updated.text != state.amountRaw) {
+                    onAmountChange(updated.text)
+                }
+            }
+        }
+    }
+
+    val noAccountsAvailable = !state.isEditMode && accounts.isEmpty()
+    val insufficientAccountsForTransfer = !state.isEditMode && state.kind == OperationKind.TRANSFER && accounts.size < 2
 
     Scaffold(
         containerColor = palette.background,
@@ -167,12 +231,17 @@ fun OperationEditorScreen(
                     modifier = Modifier.padding(horizontal = SakutaSpacing.lg, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Hide built-in numeric keypad when system IME is active (e.g. editing fee or note) or amount is masked.
-                    if (!imeVisible && !amountMasked) {
-                        MonochromeNumericKeypad(onKeyPress = appendKey)
+                    // Hide built-in numeric keypad when system IME is active (e.g. fee/note) or amount is masked.
+                    if (!imeVisible && !amountMasked && state.pendingDraftConflict == null) {
+                        MonochromeNumericKeypad(onKeyPress = applyKeypadKey)
                     }
 
-                    val saveBlocked = !state.isReady || state.isSaving || state.conflict is EditorConflict.GenerationMismatch
+                    val saveBlocked = !state.isReady ||
+                        state.isSaving ||
+                        state.pendingDraftConflict != null ||
+                        noAccountsAvailable ||
+                        insufficientAccountsForTransfer ||
+                        state.conflict is EditorConflict.GenerationMismatch
                     Button(
                         onClick = onSubmit,
                         enabled = !saveBlocked,
@@ -268,12 +337,12 @@ fun OperationEditorScreen(
                 }
             }
 
-            // Large centered amount display
+            // Large centered editable amount field with cursor, selection, in-place edits, and explicit paste (TD-05)
             item(key = "amount_hero") {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val signPrefix = when (state.kind) {
                         OperationKind.EXPENSE, OperationKind.FEE -> "−"
@@ -283,18 +352,68 @@ fun OperationEditorScreen(
                     Row(
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        val displayAmount = when {
-                            amountMasked -> SakutaFormatters.MASKED_AMOUNT
-                            state.amountRaw.isEmpty() -> "0,00"
-                            else -> "$signPrefix${state.amountRaw}"
+                        if (amountMasked) {
+                            Text(
+                                text = SakutaFormatters.MASKED_AMOUNT,
+                                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 36.sp, lineHeight = 42.sp).tabular(),
+                                color = palette.primaryText,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.semantics { contentDescription = "Сумма скрыта" },
+                            )
+                        } else {
+                            if (signPrefix.isNotEmpty() && amountFieldValue.text.isNotEmpty()) {
+                                Text(
+                                    text = signPrefix,
+                                    style = MaterialTheme.typography.headlineLarge.copy(fontSize = 36.sp, lineHeight = 42.sp).tabular(),
+                                    color = palette.primaryText,
+                                )
+                            }
+                            // Suppress platform IME while keeping native cursor, selection handles, and Copy/Paste menu.
+                            InterceptPlatformTextInput(
+                                interceptor = { _, _ -> awaitCancellation() },
+                            ) {
+                                BasicTextField(
+                                    value = amountFieldValue,
+                                    onValueChange = { incoming ->
+                                        amountFieldValue = incoming
+                                        if (incoming.text != state.amountRaw) {
+                                            onAmountChange(incoming.text)
+                                        }
+                                    },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.headlineLarge
+                                        .copy(
+                                            fontSize = 36.sp,
+                                            lineHeight = 42.sp,
+                                            color = palette.primaryText,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        .tabular(),
+                                    cursorBrush = SolidColor(palette.primaryText),
+                                    modifier = Modifier
+                                        .width(IntrinsicSize.Min)
+                                        .widthIn(min = 92.dp, max = 260.dp)
+                                        .semantics { contentDescription = "Сумма операции в сомах" },
+                                    decorationBox = { innerTextField ->
+                                        Box(contentAlignment = Alignment.Center) {
+                                            if (amountFieldValue.text.isEmpty()) {
+                                                Text(
+                                                    text = "0,00",
+                                                    style = MaterialTheme.typography.headlineLarge
+                                                        .copy(fontSize = 36.sp, lineHeight = 42.sp)
+                                                        .tabular(),
+                                                    color = palette.tertiaryText,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                )
+                            }
                         }
-                        Text(
-                            text = displayAmount,
-                            style = MaterialTheme.typography.headlineLarge.copy(fontSize = 36.sp, lineHeight = 42.sp).tabular(),
-                            color = if (state.amountRaw.isEmpty() && !amountMasked) palette.tertiaryText else palette.primaryText,
-                            textAlign = TextAlign.Center,
-                        )
                         Spacer(modifier = Modifier.size(6.dp))
                         Text(
                             text = "сом",
@@ -303,17 +422,35 @@ fun OperationEditorScreen(
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                     }
+
                     if (amountMasked) {
                         TextButton(onClick = { revealMaskedEditAmount = true }) {
                             Text("Показать и изменить сумму")
                         }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.secondarySurface)
+                                .pressScaleClickable { applyExplicitPaste() }
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "Вставить из буфера",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.secondaryText,
+                            )
+                        }
                     }
-                    state.error?.let { err ->
+
+                    val displayedError = state.error ?: state.liveAmountError
+                    displayedError?.let { err ->
                         Text(
                             text = err,
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.primaryText,
                             fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
@@ -328,13 +465,21 @@ fun OperationEditorScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.secondaryText,
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            accounts.forEach { acc ->
-                                FilterChip(
-                                    selected = state.accountId == acc.id,
-                                    onClick = { onAccountChange(acc.id) },
-                                    label = { Text(acc.name) },
-                                )
+                        if (accounts.isEmpty()) {
+                            Text(
+                                text = "Нет доступных активных счетов. Создайте счёт на вкладке «Счета».",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.primaryText,
+                            )
+                        } else {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                accounts.forEach { acc ->
+                                    FilterChip(
+                                        selected = state.accountId == acc.id,
+                                        onClick = { onAccountChange(acc.id) },
+                                        label = { Text(if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -344,13 +489,22 @@ fun OperationEditorScreen(
                     item(key = "target_account_selector") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("На счёт", style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                accounts.filter { it.id != state.accountId }.forEach { acc ->
-                                    FilterChip(
-                                        selected = state.targetAccountId == acc.id,
-                                        onClick = { onTargetAccountChange(acc.id) },
-                                        label = { Text(acc.name) },
-                                    )
+                            val targetCandidates = accounts.filter { it.id != state.accountId }
+                            if (targetCandidates.isEmpty()) {
+                                Text(
+                                    text = "Для перевода между счетами нужно минимум два активных счёта.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.secondaryText,
+                                )
+                            } else {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    targetCandidates.forEach { acc ->
+                                        FilterChip(
+                                            selected = state.targetAccountId == acc.id,
+                                            onClick = { onTargetAccountChange(acc.id) },
+                                            label = { Text(if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -473,6 +627,40 @@ fun OperationEditorScreen(
         }
     }
 
+    // Draft conflict dialog (TD-04/12): never silently discard unfinished draft or ignore requested kind.
+    state.pendingDraftConflict?.let { conflict ->
+        val existingLabel = SakutaFormatters.operationKindLabel(conflict.existingKind)
+        val requestedLabel = SakutaFormatters.operationKindLabel(conflict.requestedKind)
+        val detailParts = buildList {
+            if (conflict.existingDraft.amountRaw.isNotBlank()) {
+                add(if (hideBalances) "сумма скрыта" else "${conflict.existingDraft.amountRaw} сом")
+            }
+            if (conflict.existingDraft.note.isNotBlank()) {
+                add("«${conflict.existingDraft.note.trim()}»")
+            }
+        }
+        val detailsSuffix = if (detailParts.isNotEmpty()) " (${detailParts.joinToString(", ")})" else ""
+        AlertDialog(
+            onDismissRequest = onClose,
+            title = { Text("Незавершённый черновик") },
+            text = {
+                Text(
+                    "Сохранён черновик: $existingLabel$detailsSuffix. Продолжить его или начать новую операцию «$requestedLabel»?",
+                )
+            },
+            confirmButton = {
+                Button(onClick = onResumeDraftConflict) {
+                    Text("Продолжить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDiscardDraftConflict) {
+                    Text("Начать новое")
+                }
+            },
+        )
+    }
+
     if (showRefundDialog && state.editingOperationId != null) {
         var refundAmount by rememberSaveable { mutableStateOf(if (amountMasked) "" else state.amountRaw) }
         var refundNote by rememberSaveable { mutableStateOf("Возврат") }
@@ -506,7 +694,7 @@ fun OperationEditorScreen(
                         state.capturedVersion,
                     )
                     showRefundDialog = false
-                    onClose()
+                    onAfterSaveClose()
                 }) { Text("Добавить возврат") }
             },
             dismissButton = {

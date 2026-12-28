@@ -1,12 +1,16 @@
 package com.the1shenov.sakuta.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,7 +74,6 @@ import com.the1shenov.sakuta.ui.design.pressScaleClickable
 import com.the1shenov.sakuta.ui.design.rememberAnimationsEnabled
 import com.the1shenov.sakuta.ui.design.tabular
 import java.time.LocalDate
-import kotlin.math.roundToLong
 
 @Composable
 fun HomeScreen(
@@ -164,7 +167,7 @@ fun HomeScreen(
                         }
                         HomeSection.MONTH_SUMMARY -> item(key = "sec_month") {
                             MonthSummaryCard(
-                                monthLabel = SakutaFormatters.formatMonth(state.homeDate),
+                                monthLabel = SakutaFormatters.formatMonth(state.homeSummaryMonth),
                                 summary = summary,
                                 hideBalances = hidden,
                                 onStepMonth = onStepMonth,
@@ -202,17 +205,18 @@ private fun IosHeroBalanceCard(
     val palette = LocalSakutaPalette.current
     val animationsEnabled = rememberAnimationsEnabled()
 
-    // Display-only smooth balance transition (underlying Long data is never mutated).
-    val animatedMinor by animateFloatAsState(
-        targetValue = summary.totalBalanceMinor.toFloat(),
-        animationSpec = tween(durationMillis = if (animationsEnabled) SakutaMotion.STANDARD_MS else 0),
-        label = "balanceDisplay",
-    )
-    val shownMinor = if (kotlin.math.abs(animatedMinor - summary.totalBalanceMinor.toFloat()) < 1f) {
-        summary.totalBalanceMinor
+    // Exact string display without Long -> Float conversion (TD-03).
+    // When hiding balances, snap immediately so old unmasked digits never linger in a fade transition.
+    val exactBalanceText = if (hideBalances) {
+        SakutaFormatters.MASKED_AMOUNT
     } else {
-        animatedMinor.roundToLong()
+        SakutaFormatters.formatBalanceNumberOnly(summary.totalBalanceMinor)
     }
+    val balanceTalkBack = SakutaFormatters.balanceTalkBackDescription(
+        minor = summary.totalBalanceMinor,
+        date = homeDate,
+        hideBalances = hideBalances,
+    )
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -256,15 +260,33 @@ private fun IosHeroBalanceCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
-                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                            .semantics(mergeDescendants = true) { contentDescription = balanceTalkBack },
                         verticalAlignment = Alignment.Bottom,
                     ) {
-                        Text(
-                            text = if (hideBalances) SakutaFormatters.MASKED_AMOUNT else SakutaFormatters.formatBalanceNumberOnly(shownMinor),
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = palette.balanceCardText,
+                        AnimatedContent(
+                            targetState = exactBalanceText,
+                            transitionSpec = {
+                                val masking = targetState == SakutaFormatters.MASKED_AMOUNT ||
+                                    initialState == SakutaFormatters.MASKED_AMOUNT
+                                if (animationsEnabled && !masking) {
+                                    fadeIn(tween(SakutaMotion.QUICK_MS)) togetherWith
+                                        fadeOut(tween(SakutaMotion.QUICK_MS))
+                                } else {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                            },
                             modifier = Modifier.weight(1f, fill = false),
-                        )
+                            label = "exactBalanceTextTransition",
+                        ) { balanceStr ->
+                            Text(
+                                text = balanceStr,
+                                style = MaterialTheme.typography.headlineLarge,
+                                color = palette.balanceCardText,
+                            )
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "сом",
@@ -424,6 +446,9 @@ private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
                 text = if (hideBalances) SakutaFormatters.MASKED_AMOUNT else MoneyParser.formatKgs(rec.externalClosingMinor),
                 style = MaterialTheme.typography.titleSmall.tabular(),
                 color = palette.primaryText,
+                modifier = Modifier.semantics {
+                    contentDescription = if (hideBalances) "Сумма скрыта" else MoneyParser.formatKgs(rec.externalClosingMinor)
+                },
             )
         }
     }
@@ -512,12 +537,14 @@ private fun MonthSummaryCard(
                 MonthColumnStat(
                     label = "Доходы",
                     value = if (hideBalances) masked else SakutaFormatters.formatCompactSigned(m.incomeMinor),
+                    hideBalances = hideBalances,
                     modifier = Modifier.weight(1f),
                     onClick = { onOpenSummaryHistory(setOf(OperationKind.INCOME), CategoryFilter.All) },
                 )
                 MonthColumnStat(
                     label = "Расходы",
                     value = if (hideBalances) masked else SakutaFormatters.formatCompactUnsigned(m.netExpenseMinor),
+                    hideBalances = hideBalances,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         onOpenSummaryHistory(
@@ -529,6 +556,7 @@ private fun MonthSummaryCard(
                 MonthColumnStat(
                     label = "Разница",
                     value = if (hideBalances) masked else SakutaFormatters.formatCompactSigned(m.balanceDeltaMinor),
+                    hideBalances = hideBalances,
                     modifier = Modifier.weight(1f),
                     onClick = { onOpenSummaryHistory(emptySet(), CategoryFilter.All) },
                 )
@@ -568,14 +596,17 @@ private fun MonthSummaryCard(
                     SummaryDetailRow(
                         label = "Покупки с комиссиями",
                         value = if (hideBalances) masked else MoneyParser.formatKgs(m.grossExpenseMinor),
+                        hideBalances = hideBalances,
                     ) { onOpenSummaryHistory(setOf(OperationKind.EXPENSE, OperationKind.FEE), CategoryFilter.All) }
                     SummaryDetailRow(
                         label = "Возвраты",
                         value = if (hideBalances) masked else MoneyParser.formatKgs(m.refundMinor),
+                        hideBalances = hideBalances,
                     ) { onOpenSummaryHistory(setOf(OperationKind.REFUND), CategoryFilter.All) }
                     SummaryDetailRow(
                         label = "Чистые расходы",
                         value = if (hideBalances) masked else MoneyParser.formatKgs(m.netExpenseMinor),
+                        hideBalances = hideBalances,
                     ) {
                         onOpenSummaryHistory(
                             setOf(OperationKind.EXPENSE, OperationKind.FEE, OperationKind.REFUND),
@@ -585,6 +616,7 @@ private fun MonthSummaryCard(
                     SummaryDetailRow(
                         label = "Изменение остатка",
                         value = if (hideBalances) masked else SakutaFormatters.formatSignedKgs(m.balanceDeltaMinor),
+                        hideBalances = hideBalances,
                     ) { onOpenSummaryHistory(emptySet(), CategoryFilter.All) }
 
                     if (m.netExpenseMinor < 0L) {
@@ -609,12 +641,16 @@ private fun MonthSummaryCard(
 private fun MonthColumnStat(
     label: String,
     value: String,
+    hideBalances: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
     Column(
         modifier = modifier
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (hideBalances) "$label, сумма скрыта" else "$label, $value"
+            }
             .clip(RoundedCornerShape(12.dp))
             .pressScaleClickable { onClick() }
             .padding(vertical = 4.dp),
@@ -640,6 +676,7 @@ private fun MonthColumnStat(
 private fun SummaryDetailRow(
     label: String,
     value: String,
+    hideBalances: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
@@ -647,6 +684,9 @@ private fun SummaryDetailRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 42.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (hideBalances) "$label, сумма скрыта" else "$label, $value"
+            }
             .clip(RoundedCornerShape(10.dp))
             .pressScaleClickable { onClick() }
             .padding(vertical = 6.dp),

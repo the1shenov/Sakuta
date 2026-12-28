@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,6 +47,7 @@ fun AnalyticsScreen(
     state: SakutaUiState,
     onSelectPeriod: (AnalyticsPeriod) -> Unit,
     onStepPeriod: (Int) -> Unit,
+    onSelectAccountFilter: (String?) -> Unit,
     onOpenCategoryHistory: (java.time.LocalDate, java.time.LocalDate, CategoryFilter) -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
@@ -69,6 +74,89 @@ fun AnalyticsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(SakutaSpacing.md),
     ) {
+        // Account scope indicator & quick reset (TD-09: figures and label always match)
+        item(key = "analytics_account_filter") {
+            val activeAccounts = state.activeAccounts
+            val activeAccountLabel = analytics.filteredAccountName?.let { "Счёт: $it" } ?: "Счета: Все счета"
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = activeAccountLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (analytics.filteredAccountId != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.primaryAccent)
+                                .pressScaleClickable { onSelectAccountFilter(null) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "Сбросить",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.onPrimaryAccent,
+                            )
+                        }
+                    }
+                }
+                if (activeAccounts.size > 1) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item(key = "analytics_acc_all") {
+                            val selected = analytics.filteredAccountId == null
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (selected) palette.primaryAccent else palette.surface)
+                                    .pressScaleClickable { onSelectAccountFilter(null) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Все счета",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.onPrimaryAccent else palette.secondaryText,
+                                )
+                            }
+                        }
+                        items(activeAccounts, key = { it.id }) { acc ->
+                            val selected = analytics.filteredAccountId == acc.id
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (selected) palette.primaryAccent else palette.surface)
+                                    .pressScaleClickable { onSelectAccountFilter(acc.id) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.onPrimaryAccent else palette.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Segmented period switcher
         item(key = "analytics_period_tabs") {
             LiquidGlassSurface(
@@ -153,12 +241,14 @@ fun AnalyticsScreen(
                 AnalyticsMetricCard(
                     title = "Доходы",
                     value = if (hidden) masked else SakutaFormatters.formatSignedKgs(s.incomeMinor),
+                    hideBalances = hidden,
                     icon = SakutaIcons.IncomeArrow,
                     modifier = Modifier.weight(1f),
                 )
                 AnalyticsMetricCard(
                     title = "Чистые расходы",
                     value = if (hidden) masked else MoneyParser.formatKgs(s.netExpenseMinor),
+                    hideBalances = hidden,
                     icon = SakutaIcons.ExpenseArrow,
                     modifier = Modifier.weight(1f),
                 )
@@ -173,12 +263,14 @@ fun AnalyticsScreen(
                 AnalyticsMetricCard(
                     title = "Изменение остатка",
                     value = if (hidden) masked else SakutaFormatters.formatSignedKgs(s.balanceDeltaMinor),
+                    hideBalances = hidden,
                     icon = SakutaIcons.Transfer,
                     modifier = Modifier.weight(1f),
                 )
                 AnalyticsMetricCard(
                     title = "Средний расход",
                     value = if (hidden) masked else MoneyParser.formatKgs(analytics.averageExpenseMinor),
+                    hideBalances = hidden,
                     subtitle = "Операций: ${analytics.operationCount}",
                     modifier = Modifier.weight(1f),
                 )
@@ -293,12 +385,24 @@ private fun AnalyticsMetricCard(
     title: String,
     value: String,
     modifier: Modifier = Modifier,
+    hideBalances: Boolean = false,
     subtitle: String? = null,
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
 ) {
     val palette = LocalSakutaPalette.current
+    val metricTalkBack = if (hideBalances) {
+        buildString {
+            append("$title, сумма скрыта")
+            if (subtitle != null) append(", $subtitle")
+        }
+    } else {
+        buildString {
+            append("$title, $value")
+            if (subtitle != null) append(", $subtitle")
+        }
+    }
     LiquidGlassSurface(
-        modifier = modifier,
+        modifier = modifier.semantics(mergeDescendants = true) { contentDescription = metricTalkBack },
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
     ) {

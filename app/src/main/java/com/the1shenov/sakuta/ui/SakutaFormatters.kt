@@ -27,8 +27,10 @@ object SakutaFormatters {
 
     fun formatShortDate(date: LocalDate): String = date.format(shortDateFormatter)
 
-    fun formatMonth(date: LocalDate): String =
-        YearMonth.from(date).format(monthFormatter).replaceFirstChar { it.uppercase(ruLocale) }
+    fun formatMonth(date: LocalDate): String = formatMonth(YearMonth.from(date))
+
+    fun formatMonth(yearMonth: YearMonth): String =
+        yearMonth.format(monthFormatter).replaceFirstChar { it.uppercase(ruLocale) }
 
     fun formatSignedKgs(signedMinor: Long): String = when {
         signedMinor > 0L -> "+${MoneyParser.formatKgs(signedMinor)}"
@@ -86,6 +88,18 @@ object SakutaFormatters {
         HomeSection.LAST_STATEMENT -> "Последняя выписка"
         HomeSection.MONTH_SUMMARY -> "Сводка месяца"
         HomeSection.RECENT_OPERATIONS -> "Недавние операции"
+    }
+
+    /**
+     * TalkBack description for the Hero balance card; never leaks numeric digits when masked.
+     */
+    fun balanceTalkBackDescription(minor: Long, date: LocalDate, hideBalances: Boolean): String {
+        val dateStr = formatShortDate(date)
+        return if (hideBalances) {
+            "По записям на $dateStr, сумма скрыта"
+        } else {
+            "По записям на $dateStr, ${MoneyParser.formatKgs(minor)}"
+        }
     }
 
     /**
