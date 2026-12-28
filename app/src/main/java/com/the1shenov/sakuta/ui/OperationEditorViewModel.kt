@@ -586,6 +586,7 @@ class OperationEditorViewModel(
     }
 
     private fun updateField(transform: (OperationEditorState) -> OperationEditorState) {
+        if (_state.value.isClosing) return
         _state.update { current ->
             transform(current).copy(draftSaveFailedOnClose = false)
         }
