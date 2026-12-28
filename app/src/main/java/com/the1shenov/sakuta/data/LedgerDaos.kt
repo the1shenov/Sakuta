@@ -27,6 +27,9 @@ interface AccountDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: AccountEntity)
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(entities: List<AccountEntity>)
+
     @Update
     suspend fun update(entity: AccountEntity)
 
@@ -50,12 +53,18 @@ interface AccountDao {
 
     @Query("DELETE FROM accounts WHERE id = :accountId")
     suspend fun deleteById(accountId: String)
+
+    @Query("DELETE FROM accounts")
+    suspend fun deleteAll()
 }
 
 @Dao
 interface CategoryDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: CategoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(entities: List<CategoryEntity>)
 
     @Update
     suspend fun update(entity: CategoryEntity)
@@ -74,12 +83,18 @@ interface CategoryDao {
 
     @Query("DELETE FROM categories WHERE id = :categoryId")
     suspend fun deleteById(categoryId: String)
+
+    @Query("DELETE FROM categories")
+    suspend fun deleteAll()
 }
 
 @Dao
 interface OperationDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: OperationEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(entities: List<OperationEntity>)
 
     @Update
     suspend fun update(entity: OperationEntity)
@@ -95,6 +110,12 @@ interface OperationDao {
 
     @Query("SELECT * FROM operations WHERE original_id = :originalId AND cancelled = 0")
     suspend fun getActiveChildren(originalId: String): List<OperationEntity>
+
+    @Query("UPDATE operations SET original_id = NULL WHERE original_id IS NOT NULL")
+    suspend fun clearOriginalLinks()
+
+    @Query("DELETE FROM operations")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -122,12 +143,18 @@ interface PostingDao {
 
     @Query("SELECT * FROM postings ORDER BY posted_on ASC, id ASC")
     fun observeAll(): Flow<List<PostingEntity>>
+
+    @Query("DELETE FROM postings")
+    suspend fun deleteAll()
 }
 
 @Dao
 interface ImportDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertBatch(batch: ImportBatchEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertBatches(batches: List<ImportBatchEntity>)
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertRows(rows: List<ImportRowEntity>)
@@ -170,12 +197,30 @@ interface ImportDao {
 
     @Query("SELECT * FROM allocations WHERE row_id = :rowId")
     suspend fun getAllocationsByRow(rowId: String): List<AllocationEntity>
+
+    @Query("SELECT * FROM import_rows ORDER BY batch_id ASC, section_index ASC, row_number ASC, id ASC")
+    suspend fun getAllRows(): List<ImportRowEntity>
+
+    @Query("SELECT * FROM allocations ORDER BY row_id ASC, posting_id ASC, id ASC")
+    suspend fun getAllAllocations(): List<AllocationEntity>
+
+    @Query("DELETE FROM allocations")
+    suspend fun deleteAllAllocations()
+
+    @Query("DELETE FROM import_rows")
+    suspend fun deleteAllRows()
+
+    @Query("DELETE FROM import_batches")
+    suspend fun deleteAllBatches()
 }
 
 @Dao
 interface ReconciliationDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: ReconciliationEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(entities: List<ReconciliationEntity>)
 
     @Update
     suspend fun update(entity: ReconciliationEntity)
@@ -200,6 +245,9 @@ interface ReconciliationDao {
         """,
     )
     suspend fun markStaleFromDate(accountId: String, affectedDate: String, reason: String)
+
+    @Query("DELETE FROM reconciliations")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -212,6 +260,9 @@ interface SettingsDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: SettingsEntity)
+
+    @Query("DELETE FROM settings")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -245,4 +296,7 @@ interface ReceiptDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: ReceiptEntity)
+
+    @Query("DELETE FROM receipts")
+    suspend fun deleteAll()
 }

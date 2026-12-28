@@ -3,8 +3,10 @@ package com.the1shenov.sakuta.ui
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
@@ -76,6 +78,7 @@ private enum class OverlayRoute {
     NONE,
     EDITOR,
     SETTINGS,
+    BACKUP,
 }
 
 class MainActivity : ComponentActivity() {
@@ -101,16 +104,22 @@ class MainActivity : ComponentActivity() {
             val editorVm: OperationEditorViewModel = viewModel(
                 factory = OperationEditorViewModel.factory(app.repository, app.draftStore),
             )
+            val backupVm: BackupViewModel = viewModel(
+                factory = BackupViewModel.factory(app.backupService, app.contentResolver),
+            )
             val state by mainVm.uiState.collectAsStateWithLifecycle()
             val editorState by editorVm.state.collectAsStateWithLifecycle()
+            val backupState by backupVm.state.collectAsStateWithLifecycle()
 
             SakutaTheme(themeMode = state.settings.themeMode) {
                 SakutaRoot(
                     state = state,
                     editorState = editorState,
+                    backupState = backupState,
                     versionDisplay = versionDisplay,
                     mainVm = mainVm,
                     editorVm = editorVm,
+                    backupVm = backupVm,
                 )
             }
         }
@@ -121,14 +130,32 @@ class MainActivity : ComponentActivity() {
 private fun SakutaRoot(
     state: SakutaUiState,
     editorState: OperationEditorState,
+    backupState: BackupUiState,
     versionDisplay: String,
     mainVm: SakutaViewModel,
     editorVm: OperationEditorViewModel,
+    backupVm: BackupViewModel,
 ) {
     val palette = LocalSakutaPalette.current
     var overlay by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
     val historyListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val createBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri != null) {
+            backupVm.startExport(uri)
+        }
+    }
+
+    val openBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            backupVm.onRestoreFileSelected(uri)
+        }
+    }
 
     val openNewOperation: (OperationKind) -> Unit = { initialKind ->
         val defaultAcc = state.resolveDefaultAccountIdForNewOperation()
@@ -142,11 +169,17 @@ private fun SakutaRoot(
         }
     }
 
+    val closeBackupScreen: () -> Unit = {
+        backupVm.onScreenClosed()
+        overlay = OverlayRoute.SETTINGS
+    }
+
     BackHandler(enabled = overlay != OverlayRoute.NONE) {
-        if (overlay == OverlayRoute.EDITOR) {
-            closeEditorExplicitly()
-        } else {
-            overlay = OverlayRoute.NONE
+        when (overlay) {
+            OverlayRoute.EDITOR -> closeEditorExplicitly()
+            OverlayRoute.BACKUP -> closeBackupScreen()
+            OverlayRoute.SETTINGS -> overlay = OverlayRoute.NONE
+            OverlayRoute.NONE -> Unit
         }
     }
 
@@ -172,6 +205,7 @@ private fun SakutaRoot(
                 state = state,
                 versionDisplay = versionDisplay,
                 onClose = { overlay = OverlayRoute.NONE },
+                onOpenBackup = { overlay = OverlayRoute.BACKUP },
                 onSetThemeMode = mainVm::setThemeMode,
                 onSetRecentLimit = mainVm::setRecentLimit,
                 onMoveSection = mainVm::moveHomeSection,
@@ -180,6 +214,33 @@ private fun SakutaRoot(
                 onCreateCategory = mainVm::createCategory,
                 onRenameCategory = mainVm::renameCategory,
                 onArchiveOrDeleteCategory = mainVm::archiveOrDeleteCategory,
+            )
+        }
+
+        OverlayRoute.BACKUP -> {
+            BackupRestoreScreen(
+                state = backupState,
+                hideBalances = state.hideBalances,
+                onClose = closeBackupScreen,
+                onSelectMode = backupVm::setMode,
+                onExportPasswordChange = backupVm::onExportPasswordChange,
+                onExportPasswordConfirmChange = backupVm::onExportPasswordConfirmChange,
+                onToggleExportPasswordVisible = backupVm::toggleExportPasswordVisible,
+                onToggleExportConfirmVisible = backupVm::toggleExportConfirmVisible,
+                onRequestCreateBackup = {
+                    if (backupVm.validateExportBeforePicker()) {
+                        createBackupLauncher.launch(backupVm.defaultExportFileName())
+                    }
+                },
+                onRequestPickRestoreFile = {
+                    openBackupLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+                },
+                onRestorePasswordChange = backupVm::onRestorePasswordChange,
+                onToggleRestorePasswordVisible = backupVm::toggleRestorePasswordVisible,
+                onStartRestorePreview = backupVm::startRestorePreview,
+                onConfirmRestore = backupVm::confirmRestore,
+                onClearPreview = backupVm::clearPreview,
+                onCancelOperation = backupVm::cancelActiveOperation,
             )
         }
 

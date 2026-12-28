@@ -1,0 +1,1160 @@
+package com.the1shenov.sakuta.backup
+
+import android.content.Context
+import androidx.lifecycle.SavedStateHandle
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.the1shenov.sakuta.data.DraftEntity
+import com.the1shenov.sakuta.data.DraftStore
+import com.the1shenov.sakuta.data.HomeSection
+import com.the1shenov.sakuta.data.ImportRowSpec
+import com.the1shenov.sakuta.data.LedgerRepository
+import com.the1shenov.sakuta.data.ProbeEntryEntity
+import com.the1shenov.sakuta.data.SakutaDatabase
+import com.the1shenov.sakuta.data.StatementImportCommand
+import com.the1shenov.sakuta.data.ThemeMode
+import com.the1shenov.sakuta.data.toDomain
+import com.the1shenov.sakuta.domain.Account
+import com.the1shenov.sakuta.domain.AccountKind
+import com.the1shenov.sakuta.domain.Category
+import com.the1shenov.sakuta.domain.CategoryKind
+import com.the1shenov.sakuta.domain.CommandConflictException
+import com.the1shenov.sakuta.domain.GenerationMismatchException
+import com.the1shenov.sakuta.domain.ImportRowDecision
+import com.the1shenov.sakuta.domain.LedgerCalculator
+import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.domain.ReconciliationStatus
+import com.the1shenov.sakuta.domain.StaleRevisionException
+import com.the1shenov.sakuta.ui.OperationEditorViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.time.Instant
+import java.time.LocalDate
+import java.util.concurrent.Executor
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class S41FullBackupRestoreTest {
+
+    private val fastLimits = BackupLimits(kdfIterations = 100_000)
+
+    private fun appContext(): Context = ApplicationProvider.getApplicationContext()
+
+    private fun newInMemoryDb(direct: Boolean = false): SakutaDatabase {
+        val builder = Room.inMemoryDatabaseBuilder(appContext(), SakutaDatabase::class.java)
+            .allowMainThreadQueries()
+        if (direct) {
+            val directExecutor = Executor { it.run() }
+            builder.setQueryExecutor(directExecutor).setTransactionExecutor(directExecutor)
+        }
+        return builder.build()
+    }
+
+    private fun newTempCacheDir(prefix: String): File =
+        Files.createTempDirectory(prefix).toFile()
+
+    private fun countRows(db: SakutaDatabase, table: String): Int {
+        db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM $table").use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+    }
+
+    private data class FullDbState(
+        val accounts: List<com.the1shenov.sakuta.data.AccountEntity>,
+        val categories: List<com.the1shenov.sakuta.data.CategoryEntity>,
+        val operations: List<com.the1shenov.sakuta.data.OperationEntity>,
+        val postings: List<com.the1shenov.sakuta.data.PostingEntity>,
+        val importBatches: List<com.the1shenov.sakuta.data.ImportBatchEntity>,
+        val importRows: List<com.the1shenov.sakuta.data.ImportRowEntity>,
+        val allocations: List<com.the1shenov.sakuta.data.AllocationEntity>,
+        val reconciliations: List<com.the1shenov.sakuta.data.ReconciliationEntity>,
+        val settings: com.the1shenov.sakuta.data.SettingsEntity?,
+    )
+
+    private suspend fun captureFullState(db: SakutaDatabase): FullDbState = FullDbState(
+        accounts = db.accountDao().getAll().sortedBy { it.id },
+        categories = db.categoryDao().getAll().sortedBy { it.id },
+        operations = db.operationDao().getAll().sortedBy { it.id },
+        postings = db.postingDao().getAll().sortedBy { it.id },
+        importBatches = db.importDao().getAllBatches().sortedBy { it.id },
+        importRows = db.importDao().getAllRows().sortedBy { it.id },
+        allocations = db.importDao().getAllAllocations().sortedBy { it.id },
+        reconciliations = db.reconciliationDao().getAll().sortedBy { it.id },
+        settings = db.settingsDao().get(),
+    )
+
+    /**
+     * Populates ALL 9 working Room v2 tables (accounts, categories, operations with refunds/transfers/
+     * fees/edits/cancellations, postings, import_batches, import_rows with bankId, allocations,
+     * reconciliations, settings) PLUS excluded local tables (drafts, receipts, s0_probe_entries).
+     */
+    private suspend fun populateRichLedger(db: SakutaDatabase): LedgerRepository {
+        val repo = LedgerRepository(db)
+        val apr1 = LocalDate.of(2026, 4, 1)
+        val apr2 = LocalDate.of(2026, 4, 2)
+        val apr3 = LocalDate.of(2026, 4, 3)
+        val apr4 = LocalDate.of(2026, 4, 4)
+        val apr5 = LocalDate.of(2026, 4, 5)
+        val apr6 = LocalDate.of(2026, 4, 6)
+
+        repo.createAccount(
+            "c_acc_mbank",
+            Account("acc_mbank", "MBANK", AccountKind.MBANK, openingMinor = 1_000_000L, openingOn = apr1, sortOrder = 0, isPrimary = true),
+        )
+        repo.createAccount(
+            "c_acc_cash",
+            Account("acc_cash", "Наличные", AccountKind.CASH, openingMinor = 50_000L, openingOn = apr1, sortOrder = 1, hiddenOnHome = true),
+        )
+        repo.createAccount(
+            "c_acc_arch",
+            Account("acc_arch", "Старая карта", AccountKind.CARD, openingMinor = 10_000L, openingOn = apr1, archived = true, sortOrder = 2),
+        )
+        repo.setPrimaryAccount("c_primary", "acc_mbank", expectedGeneration = 1L)
+
+        repo.createCategory("c_cat_food", Category("cat_food", "Продукты", CategoryKind.EXPENSE, sortOrder = 0))
+        repo.createCategory("c_cat_fee", Category("cat_fee", "Комиссия", CategoryKind.EXPENSE, sortOrder = 1))
+        repo.createCategory("c_cat_sal", Category("cat_sal", "Зарплата", CategoryKind.INCOME, sortOrder = 2))
+        repo.createCategory("c_cat_old", Category("cat_old", "Архив", CategoryKind.EXPENSE, archived = true, sortOrder = 3))
+
+        // Income
+        repo.recordIncome(
+            commandId = "c_op_inc",
+            operationId = "op_inc",
+            postingId = "post_inc",
+            accountId = "acc_mbank",
+            amountMinor = 500_000L,
+            occurredOn = apr2,
+            categoryId = "cat_sal",
+            note = "Аванс",
+            postedOn = apr2,
+        )
+        // Expense + Refund (self-FK originalId)
+        repo.recordExpense(
+            commandId = "c_op_buy",
+            operationId = "op_buy",
+            postingId = "post_buy",
+            accountId = "acc_mbank",
+            amountMinor = 125_050L,
+            occurredOn = apr3,
+            categoryId = "cat_food",
+            note = "Супермаркет",
+            postedOn = apr3,
+        )
+        repo.recordRefund(
+            commandId = "c_op_refund",
+            refundOperationId = "op_refund",
+            postingId = "post_refund",
+            originalPurchaseId = "op_buy",
+            amountMinor = 20_000L,
+            occurredOn = apr4,
+            note = "Частичный возврат",
+            postedOn = apr4,
+        )
+        // Transfer + Fee (self-FK originalId)
+        repo.recordTransfer(
+            commandId = "c_op_transfer",
+            transferOperationId = "op_transfer",
+            fromPostingId = "post_tr_out",
+            toPostingId = "post_tr_in",
+            fromAccountId = "acc_mbank",
+            toAccountId = "acc_cash",
+            amountMinor = 200_000L,
+            occurredOn = apr5,
+            note = "Снятие в банкомате",
+            fromPostedOn = apr5,
+            toPostedOn = apr5,
+            feeAmountMinor = 1_000L,
+            feeOperationId = "op_fee",
+            feePostingId = "post_fee",
+            feeCategoryId = "cat_fee",
+        )
+        // Edited operation (version = 2)
+        repo.recordExpense(
+            commandId = "c_op_edit_create",
+            operationId = "op_edited",
+            postingId = "post_edited",
+            accountId = "acc_cash",
+            amountMinor = 5_000L,
+            occurredOn = apr5,
+            categoryId = "cat_food",
+            note = "До правки",
+        )
+        repo.editOperation(
+            commandId = "c_op_edit_apply",
+            operationId = "op_edited",
+            expectedVersion = 1L,
+            expectedGeneration = 1L,
+            newAmountMinor = 7_500L,
+            newNote = "После правки",
+        )
+        // Cancelled operation
+        repo.recordExpense(
+            commandId = "c_op_cancel_create",
+            operationId = "op_cancelled",
+            postingId = "post_cancelled",
+            accountId = "acc_cash",
+            amountMinor = 9_900L,
+            occurredOn = apr6,
+            categoryId = "cat_food",
+            note = "Ошибочная запись",
+        )
+        repo.cancelOperation(
+            commandId = "c_op_cancel_apply",
+            operationId = "op_cancelled",
+            expectedVersion = 1L,
+            expectedGeneration = 1L,
+        )
+
+        // Statement import with bankId (leading zeros), allocations, and reconciliation
+        val meta = repo.getDatasetMeta()
+        val imp = repo.commitStatementImport(
+            StatementImportCommand(
+                commandId = "c_imp_apr",
+                batchId = "batch_apr",
+                reconciliationId = "rec_apr",
+                accountId = "acc_mbank",
+                periodStart = apr1,
+                periodEnd = apr5,
+                fileFingerprint = "sha256:s41-rich-fixture",
+                parserVersion = 1,
+                statementOpeningMinor = 1_000_000L,
+                statementClosingMinor = 1_193_950L,
+                expectedGeneration = meta.generation,
+                expectedRevision = meta.revision,
+                rows = listOf(
+                    ImportRowSpec(
+                        rowId = "row_inc",
+                        sheetName = "Выписка",
+                        rowNumber = 2,
+                        occurredOn = apr2,
+                        postedOn = apr2,
+                        bankId = "000101",
+                        signedMinor = 500_000L,
+                        description = "Зачисление",
+                        decision = ImportRowDecision.LINKED,
+                        existingAllocations = listOf("post_inc" to 500_000L),
+                    ),
+                    ImportRowSpec(
+                        rowId = "row_buy",
+                        sheetName = "Выписка",
+                        rowNumber = 3,
+                        occurredOn = apr3,
+                        postedOn = apr3,
+                        bankId = "000102",
+                        signedMinor = -125_050L,
+                        description = "Покупка",
+                        decision = ImportRowDecision.LINKED,
+                        existingAllocations = listOf("post_buy" to -125_050L),
+                    ),
+                    ImportRowSpec(
+                        rowId = "row_refund",
+                        sheetName = "Выписка",
+                        rowNumber = 4,
+                        occurredOn = apr4,
+                        postedOn = apr4,
+                        bankId = "000103",
+                        signedMinor = 20_000L,
+                        description = "Возврат",
+                        decision = ImportRowDecision.LINKED,
+                        existingAllocations = listOf("post_refund" to 20_000L),
+                    ),
+                    ImportRowSpec(
+                        rowId = "row_atm",
+                        sheetName = "Выписка",
+                        rowNumber = 5,
+                        occurredOn = apr5,
+                        postedOn = apr5,
+                        bankId = "000104",
+                        signedMinor = -201_000L,
+                        description = "Снятие ATM + комиссия",
+                        decision = ImportRowDecision.LINKED,
+                        existingAllocations = listOf("post_tr_out" to -200_000L, "post_fee" to -1_000L),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(ReconciliationStatus.RECONCILED, imp.reconciliation.status)
+
+        // Non-default view settings
+        repo.updateViewSettings(
+            themeMode = ThemeMode.DARK,
+            recentLimit = 12,
+            homeSectionOrder = listOf(HomeSection.RECENT, HomeSection.SUMMARY, HomeSection.BALANCE, HomeSection.LAST_STATEMENT),
+            expectedGeneration = 1L,
+        )
+
+        // Excluded local tables: Draft, Receipt (already created by commands above), and s0_probe_entries
+        db.draftDao().upsert(
+            DraftEntity(
+                id = "draft_secret_sentinel",
+                kind = OperationKind.EXPENSE.name,
+                amountRaw = "777,77",
+                accountId = "acc_mbank",
+                targetAccountId = null,
+                categoryId = "cat_food",
+                occurredOn = apr6.toString(),
+                note = "SECRET_DRAFT_NOTE_NOT_FOR_BACKUP",
+                feeRaw = "",
+                updatedAtEpochMs = 1_700_000_000_000L,
+            ),
+        )
+        db.probeEntryDao().insert(
+            ProbeEntryEntity(amountMinor = 999_888L, createdAtEpochMs = 1_700_000_000_123L),
+        )
+        return repo
+    }
+
+    @Test
+    fun fullSchemaExportRestoreCleanInstallAndRepeatRestoreAreExactAndIdempotent() = runTest {
+        val srcDb = newInMemoryDb()
+        val cleanDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-full-")
+        val backupFile = File(cacheDir, "full-backup.sktb")
+        val password = "Sakuta-S41-Strong-Passphrase!".toCharArray()
+        val fixedExportTime = Instant.parse("2026-04-15T10:30:00Z").toEpochMilli() // 16:30 Asia/Bishkek
+
+        try {
+            assertEquals("sakuta-backup-2026-04-15-1630.sktb", FullLedgerBackupService.defaultBackupFileName(fixedExportTime))
+
+            populateRichLedger(srcDb)
+            val srcState = captureFullState(srcDb)
+            assertEquals(3, srcState.accounts.size)
+            assertEquals(4, srcState.categories.size)
+            assertEquals(7, srcState.operations.size)
+            assertEquals(2L, srcState.operations.first { it.id == "op_edited" }.version)
+            assertTrue(srcState.operations.first { it.id == "op_cancelled" }.cancelled)
+            assertEquals(1, srcState.importBatches.size)
+            assertEquals(4, srcState.importRows.size)
+            assertEquals(5, srcState.allocations.size)
+            assertEquals(1, srcState.reconciliations.size)
+            assertEquals(ThemeMode.DARK.name, srcState.settings?.themeMode)
+            assertEquals(12, srcState.settings?.recentLimit)
+
+            // Export with default BackupLimits() (210,000 PBKDF2 iterations) to verify production defaults.
+            val exportService = FullLedgerBackupService(
+                context = appContext(),
+                db = srcDb,
+                cacheDir = cacheDir,
+                clockEpochMs = { fixedExportTime },
+            )
+            val exportPhases = mutableListOf<BackupProgressPhase>()
+            val exportResult = exportService.exportToFile(
+                destinationFile = backupFile,
+                password = password,
+                onProgress = { exportPhases.add(it.phase) },
+            )
+            assertTrue(backupFile.exists() && backupFile.length() > BackupContainer.HEADER_BYTES)
+            assertEquals(fixedExportTime, exportResult.exportedAtEpochMs)
+            assertEquals(3, exportResult.counts.accounts)
+            assertEquals(7, exportResult.counts.operations)
+            assertEquals(5, exportResult.counts.allocations)
+            assertTrue(exportPhases.contains(BackupProgressPhase.READING_DATABASE))
+            assertTrue(exportPhases.contains(BackupProgressPhase.ENCRYPTING))
+            assertTrue(exportPhases.contains(BackupProgressPhase.COMPLETED))
+
+            // Verify excluded tables (drafts, receipts, s0_probe_entries) are NOT present in decrypted JSON.
+            val rawPlain = ByteArrayOutputStream()
+            backupFile.inputStream().use { input ->
+                BackupContainer.decrypt(input = input, output = rawPlain, password = password)
+            }
+            val jsonText = rawPlain.toString(StandardCharsets.UTF_8.name())
+            assertFalse("drafts must be excluded from snapshot", jsonText.contains("SECRET_DRAFT_NOTE_NOT_FOR_BACKUP"))
+            assertFalse("drafts key must be excluded", jsonText.contains("\"drafts\""))
+            assertFalse("receipts key must be excluded", jsonText.contains("\"receipts\""))
+            assertFalse("s0_probe_entries must be excluded", jsonText.contains("999888"))
+            assertFalse("s0_probe_entries key must be excluded", jsonText.contains("s0_probe_entries"))
+
+            // 1. Restore onto CLEAN install (empty DB).
+            val cleanService = FullLedgerBackupService(
+                context = appContext(),
+                db = cleanDb,
+                cacheDir = cacheDir,
+                clockEpochMs = { fixedExportTime + 60_000L },
+            )
+            val preview = cleanService.prepareRestorePreview(backupFile, password)
+            assertEquals(FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION, preview.snapshotFormatVersion)
+            assertEquals("KGS", preview.currency)
+            assertEquals(fixedExportTime, preview.exportedAtEpochMs)
+            assertEquals(0, preview.diff.current.accountsCount)
+            assertEquals(3, preview.diff.backup.accountsCount)
+            assertTrue(preview.diff.differences.isNotEmpty())
+
+            val restoreResult = cleanService.confirmRestore(preview, limits = fastLimits)
+            assertEquals(2L, restoreResult.newGeneration)
+            assertEquals(1L, restoreResult.newRevision)
+
+            // Exact equality of ALL 9 working tables, IDs, versions, relations, and settings.
+            val restoredState = captureFullState(cleanDb)
+            assertEquals(srcState, restoredState)
+
+            // Exact equality of financial totals (balances + period summary).
+            val srcAccountsById = srcState.accounts.map { it.toDomain() }.associateBy { it.id }
+            val dstAccountsById = restoredState.accounts.map { it.toDomain() }.associateBy { it.id }
+            val srcOpsById = srcState.operations.map { it.toDomain() }.associateBy { it.id }
+            val dstOpsById = restoredState.operations.map { it.toDomain() }.associateBy { it.id }
+            val srcPostings = srcState.postings.map { it.toDomain() }
+            val dstPostings = restoredState.postings.map { it.toDomain() }
+            val apr10 = LocalDate.of(2026, 4, 10)
+
+            assertEquals(
+                LedgerCalculator.accountBalanceThrough(srcAccountsById.getValue("acc_mbank"), srcOpsById, srcPostings, apr10),
+                LedgerCalculator.accountBalanceThrough(dstAccountsById.getValue("acc_mbank"), dstOpsById, dstPostings, apr10),
+            )
+            assertEquals(
+                LedgerCalculator.accountBalanceThrough(srcAccountsById.getValue("acc_cash"), srcOpsById, srcPostings, apr10),
+                LedgerCalculator.accountBalanceThrough(dstAccountsById.getValue("acc_cash"), dstOpsById, dstPostings, apr10),
+            )
+            assertEquals(
+                LedgerCalculator.periodSummary(srcAccountsById, srcOpsById, srcPostings, LocalDate.of(2026, 4, 1), LocalDate.of(2026, 4, 30)),
+                LedgerCalculator.periodSummary(dstAccountsById, dstOpsById, dstPostings, LocalDate.of(2026, 4, 1), LocalDate.of(2026, 4, 30)),
+            )
+
+            // 2. Repeated restore onto the already-restored DB -> zero duplicates, generation increments +1 again.
+            val preview2 = cleanService.prepareRestorePreview(backupFile, password)
+            assertEquals(2L, preview2.capturedGeneration)
+            assertEquals(1L, preview2.capturedRevision)
+            assertTrue("Identical state should report no differences", preview2.diff.differences.isEmpty())
+
+            val restoreResult2 = cleanService.confirmRestore(preview2, limits = fastLimits)
+            assertEquals(3L, restoreResult2.newGeneration)
+            assertEquals(1L, restoreResult2.newRevision)
+            assertEquals(srcState, captureFullState(cleanDb))
+            assertEquals(0, countRows(cleanDb, "drafts"))
+            assertEquals(0, countRows(cleanDb, "receipts"))
+
+            // No leftover temporary files in cacheDir besides our explicit backupFile.
+            val remainingCacheFiles = cacheDir.listFiles()?.map { it.name }.orEmpty()
+            assertEquals(listOf(backupFile.name), remainingCacheFiles)
+        } finally {
+            srcDb.close()
+            cleanDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreClearsDraftsAndReceiptsIncrementsLocalGenerationNotFromFileAndPreservesProbeEntries() = runTest {
+        val srcDb = newInMemoryDb()
+        val targetDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-local-gen-")
+        val backupFile = File(cacheDir, "local-gen.sktb")
+        val password = "pass-local-gen-123".toCharArray()
+
+        try {
+            // Source DB has generation = 1.
+            populateRichLedger(srcDb)
+            val srcService = FullLedgerBackupService(appContext(), srcDb, cacheDir)
+            srcService.exportToFile(backupFile, password, limits = fastLimits)
+
+            // Target DB has local generation = 7, existing drafts, receipts, and s0_probe_entries.
+            val targetRepo = LedgerRepository(targetDb)
+            targetRepo.createAccount(
+                "t_acc",
+                Account("t_acc", "Старый счёт", AccountKind.CASH, openingMinor = 1_000L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+            targetDb.openHelper.writableDatabase.execSQL("UPDATE datasets SET generation = 7, revision = 19 WHERE id = 1")
+            targetDb.draftDao().upsert(
+                DraftEntity(
+                    id = "target_draft_1",
+                    kind = OperationKind.EXPENSE.name,
+                    amountRaw = "500",
+                    accountId = "t_acc",
+                    targetAccountId = null,
+                    categoryId = null,
+                    occurredOn = "2026-04-10",
+                    note = "Черновик до восстановления",
+                    feeRaw = "",
+                    updatedAtEpochMs = 1000L,
+                ),
+            )
+            targetDb.probeEntryDao().insert(ProbeEntryEntity(amountMinor = 42_00L, createdAtEpochMs = 555L))
+
+            assertTrue(countRows(targetDb, "drafts") > 0)
+            assertTrue(countRows(targetDb, "receipts") > 0)
+            assertEquals(1, countRows(targetDb, "s0_probe_entries"))
+
+            val targetService = FullLedgerBackupService(appContext(), targetDb, cacheDir)
+            val preview = targetService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            assertEquals(7L, preview.capturedGeneration)
+            assertEquals(19L, preview.capturedRevision)
+
+            val res = targetService.confirmRestore(preview, limits = fastLimits)
+            // Generation MUST be local 7 + 1 = 8 (NOT source's 1 or 2).
+            assertEquals(8L, res.newGeneration)
+            assertEquals(1L, res.newRevision)
+            val meta = targetRepo.getDatasetMeta()
+            assertEquals(8L, meta.generation)
+            assertEquals(1L, meta.revision)
+
+            // Drafts & receipts cleared; s0_probe_entries untouched.
+            assertEquals(0, countRows(targetDb, "drafts"))
+            assertEquals(0, countRows(targetDb, "receipts"))
+            assertEquals(listOf(42_00L), targetDb.probeEntryDao().getAll().map { it.amountMinor })
+        } finally {
+            srcDb.close()
+            targetDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun t10NegativeScenariosLeaveLiveDbDraftsReceiptsAndGenerationCompletelyUntouched() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-t10-neg-")
+        val validBackup = File(cacheDir, "valid.sktb")
+        val password = "correct-password-2026".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir)
+                .exportToFile(validBackup, password, limits = fastLimits)
+
+            // Seed liveDb with sentinel state + draft + receipt + generation=3.
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "live_c1",
+                Account("live_acc", "Живой счёт", AccountKind.MBANK, openingMinor = 77_700L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+            liveDb.openHelper.writableDatabase.execSQL("UPDATE datasets SET generation = 3 WHERE id = 1")
+            liveDb.draftDao().upsert(
+                DraftEntity(
+                    id = "live_draft",
+                    kind = OperationKind.EXPENSE.name,
+                    amountRaw = "123",
+                    accountId = "live_acc",
+                    targetAccountId = null,
+                    categoryId = null,
+                    occurredOn = "2026-04-10",
+                    note = "Не удалять при ошибке",
+                    feeRaw = "",
+                    updatedAtEpochMs = 2000L,
+                ),
+            )
+
+            val expectedState = captureFullState(liveDb)
+            val expectedMeta = liveRepo.getDatasetMeta()
+            val expectedDraftCount = countRows(liveDb, "drafts")
+            val expectedReceiptCount = countRows(liveDb, "receipts")
+
+            suspend fun assertLiveUntouched() {
+                assertEquals(expectedState, captureFullState(liveDb))
+                assertEquals(expectedMeta, liveRepo.getDatasetMeta())
+                assertEquals(expectedDraftCount, countRows(liveDb, "drafts"))
+                assertEquals(expectedReceiptCount, countRows(liveDb, "receipts"))
+                assertNotNull(liveDb.draftDao().getById("live_draft"))
+            }
+
+            val liveService = FullLedgerBackupService(appContext(), liveDb, cacheDir)
+
+            // 1. Wrong password
+            assertBackupFails(BackupErrorCode.WRONG_PASSWORD_OR_CORRUPTED) {
+                liveService.prepareRestorePreview(validBackup, "wrong-password".toCharArray(), limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 2. Empty password (both restore & export)
+            assertBackupFails(BackupErrorCode.EMPTY_PASSWORD) {
+                liveService.prepareRestorePreview(validBackup, CharArray(0), limits = fastLimits)
+            }
+            assertBackupFails(BackupErrorCode.EMPTY_PASSWORD) {
+                liveService.exportToFile(File(cacheDir, "empty-pass.sktb"), CharArray(0), limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 3. Corrupted ciphertext byte
+            val corruptedFile = File(cacheDir, "corrupted.sktb").apply {
+                val bytes = validBackup.readBytes()
+                bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
+                writeBytes(bytes)
+            }
+            assertBackupFails(BackupErrorCode.WRONG_PASSWORD_OR_CORRUPTED) {
+                liveService.prepareRestorePreview(corruptedFile, password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 4. Truncated file
+            val truncatedFile = File(cacheDir, "truncated.sktb").apply {
+                val bytes = validBackup.readBytes()
+                writeBytes(bytes.copyOf(bytes.size - 10))
+            }
+            assertBackupFails(BackupErrorCode.WRONG_PASSWORD_OR_CORRUPTED) {
+                liveService.prepareRestorePreview(truncatedFile, password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 5. "{}" / non-container file
+            val emptyObjFile = File(cacheDir, "empty-obj.sktb").apply { writeText("{}") }
+            assertBackupFails(BackupErrorCode.INVALID_FORMAT) {
+                liveService.prepareRestorePreview(emptyObjFile, password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 6. Invalid JSON payloads inside valid encrypted SKTB container
+            val badPayloads = listOf(
+                "{}",
+                "not-json-at-all",
+                """{"snapshotFormatVersion":2,"exportedAtEpochMs":1000,"currency":"USD","counts":{"accounts":0,"categories":0,"operations":0,"postings":0,"importBatches":0,"importRows":0,"allocations":0,"reconciliations":0,"hasSettings":false},"totals":{"activeAccountsCount":0,"activeOperationsCount":0,"activeAccountsBalanceMinor":0,"allAccountsBalanceMinor":0},"accounts":[],"categories":[],"operations":[],"postings":[],"importBatches":[],"importRows":[],"allocations":[],"reconciliations":[],"settings":null}""",
+                """{"snapshotFormatVersion":2.5,"exportedAtEpochMs":1000}""",
+            )
+            for ((idx, payload) in badPayloads.withIndex()) {
+                val badEnc = File(cacheDir, "bad-json-$idx.sktb")
+                val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+                badEnc.outputStream().use { out ->
+                    BackupContainer.encrypt(bytes.inputStream(), bytes.size.toLong(), out, password, limits = fastLimits)
+                }
+                assertBackupFails(BackupErrorCode.INVALID_FORMAT) {
+                    liveService.prepareRestorePreview(badEnc, password, limits = fastLimits)
+                }
+                assertLiveUntouched()
+            }
+
+            // 7. Incompatible container version (99)
+            val foreignContainerFile = File(cacheDir, "foreign-container.sktb").apply {
+                val bytes = validBackup.readBytes()
+                ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).putShort(4, 99.toShort())
+                writeBytes(bytes)
+            }
+            assertBackupFails(BackupErrorCode.UNSUPPORTED_VERSION) {
+                liveService.prepareRestorePreview(foreignContainerFile, password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 8. Incompatible snapshot format version (99) inside valid SKTB container
+            val foreignSnapshotFile = File(cacheDir, "foreign-snapshot.sktb")
+            val foreignJson = """{"snapshotFormatVersion":99,"exportedAtEpochMs":1000}""".toByteArray(StandardCharsets.UTF_8)
+            foreignSnapshotFile.outputStream().use { out ->
+                BackupContainer.encrypt(foreignJson.inputStream(), foreignJson.size.toLong(), out, password, limits = fastLimits)
+            }
+            assertBackupFails(BackupErrorCode.UNSUPPORTED_VERSION) {
+                liveService.prepareRestorePreview(foreignSnapshotFile, password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 9. Insufficient free space
+            val lowSpaceService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                freeSpaceProvider = FreeSpaceProvider { 64L },
+            )
+            assertBackupFails(BackupErrorCode.INSUFFICIENT_SPACE) {
+                lowSpaceService.prepareRestorePreview(validBackup, password, limits = fastLimits)
+            }
+            assertBackupFails(BackupErrorCode.INSUFFICIENT_SPACE) {
+                lowSpaceService.exportToFile(File(cacheDir, "low-space-out.sktb"), password, limits = fastLimits)
+            }
+            assertLiveUntouched()
+
+            // 10. Interruption / cancellation during export, preview, and confirmRestore
+            try {
+                liveService.exportToFile(
+                    destinationFile = File(cacheDir, "cancelled-export.sktb"),
+                    password = password,
+                    limits = fastLimits,
+                    isCancelled = { true },
+                )
+                fail("Expected CancellationException on cancelled export")
+            } catch (_: CancellationException) {
+                // expected
+            }
+            try {
+                liveService.prepareRestorePreview(
+                    sourceFile = validBackup,
+                    password = password,
+                    limits = fastLimits,
+                    isCancelled = { true },
+                )
+                fail("Expected CancellationException on cancelled preview")
+            } catch (_: CancellationException) {
+                // expected
+            }
+            val validPreview = liveService.prepareRestorePreview(validBackup, password, limits = fastLimits)
+            try {
+                liveService.confirmRestore(
+                    preview = validPreview,
+                    limits = fastLimits,
+                    isCancelled = { true },
+                )
+                fail("Expected CancellationException on cancelled confirmRestore")
+            } catch (_: CancellationException) {
+                // expected
+            }
+            assertLiveUntouched()
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun liveDbModificationBetweenPreviewAndConfirmBlocksRestore() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-stale-preview-")
+        val backupFile = File(cacheDir, "backup.sktb")
+        val password = "stale-preview-pass".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "live_acc_1",
+                Account("live_acc", "Текущий", AccountKind.CASH, openingMinor = 10_000L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+
+            val service = FullLedgerBackupService(appContext(), liveDb, cacheDir)
+            val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+
+            // Mutate live DB AFTER preview -> revision advances!
+            liveRepo.recordExpense(
+                commandId = "live_exp_after_preview",
+                operationId = "op_after_preview",
+                accountId = "live_acc",
+                amountMinor = 2_500L,
+                occurredOn = LocalDate.of(2026, 4, 10),
+                note = "Новая покупка после предпросмотра",
+            )
+            val stateAfterMutation = captureFullState(liveDb)
+
+            try {
+                service.confirmRestore(preview, limits = fastLimits)
+                fail("Expected StaleRevisionException when live DB changed after preview")
+            } catch (_: StaleRevisionException) {
+                // expected
+            }
+            // Live DB must still contain the new expense and NOT be replaced.
+            assertEquals(stateAfterMutation, captureFullState(liveDb))
+
+            // Also verify generation mismatch between preview and confirm blocks restore.
+            val preview2 = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            liveDb.openHelper.writableDatabase.execSQL("UPDATE datasets SET generation = generation + 1 WHERE id = 1")
+            try {
+                service.confirmRestore(preview2, limits = fastLimits)
+                fail("Expected GenerationMismatchException when live generation changed after preview")
+            } catch (_: GenerationMismatchException) {
+                // expected
+            }
+            assertEquals(stateAfterMutation, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun safetyBackupFailureStopsRestoreWithoutMutatingLiveDb() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-safety-fail-")
+        val backupFile = File(cacheDir, "backup.sktb")
+        val password = "safety-test-pass".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "live_c1",
+                Account("live_acc", "Живой", AccountKind.CASH, openingMinor = 55_000L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+            liveDb.draftDao().upsert(
+                DraftEntity(
+                    id = "d_keep",
+                    kind = OperationKind.EXPENSE.name,
+                    amountRaw = "100",
+                    accountId = "live_acc",
+                    targetAccountId = null,
+                    categoryId = null,
+                    occurredOn = "2026-04-10",
+                    note = "Должен выжить",
+                    feeRaw = "",
+                    updatedAtEpochMs = 1000L,
+                ),
+            )
+
+            val beforeState = captureFullState(liveDb)
+            val beforeMeta = liveRepo.getDatasetMeta()
+
+            val service = FullLedgerBackupService(appContext(), liveDb, cacheDir)
+            val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+
+            // 1. Empty explicit safety backup password -> SafetyBackupFailedException, DB untouched.
+            try {
+                service.confirmRestore(preview, safetyBackupPassword = CharArray(0), limits = fastLimits)
+                fail("Expected SafetyBackupFailedException on empty safety password")
+            } catch (_: SafetyBackupFailedException) {
+                // expected
+            }
+            assertEquals(beforeState, captureFullState(liveDb))
+            assertEquals(beforeMeta, liveRepo.getDatasetMeta())
+            assertNotNull(liveDb.draftDao().getById("d_keep"))
+
+            // 2. Invalid BackupLimits for safety backup -> SafetyBackupFailedException, DB untouched.
+            try {
+                service.confirmRestore(preview, limits = BackupLimits(chunkSizeBytes = 1024))
+                fail("Expected SafetyBackupFailedException on invalid safety limits")
+            } catch (_: SafetyBackupFailedException) {
+                // expected
+            }
+            assertEquals(beforeState, captureFullState(liveDb))
+            assertEquals(beforeMeta, liveRepo.getDatasetMeta())
+
+            // 3. Insufficient disk space during safety backup -> BackupException(INSUFFICIENT_SPACE), DB untouched.
+            val lowSpaceConfirmService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                freeSpaceProvider = FreeSpaceProvider { 10L },
+            )
+            assertBackupFails(BackupErrorCode.INSUFFICIENT_SPACE) {
+                lowSpaceConfirmService.confirmRestore(preview, limits = fastLimits)
+            }
+            assertEquals(beforeState, captureFullState(liveDb))
+            assertEquals(beforeMeta, liveRepo.getDatasetMeta())
+            assertNotNull(liveDb.draftDao().getById("d_keep"))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun generationRegressionBlocksStaleFormsCommandsDraftsAndEnforcesNewGenerationIdempotency() {
+        val testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+        val db = newInMemoryDb(direct = true)
+        val cacheDir = newTempCacheDir("sakuta-s41-gen-reg-")
+        val backupFile = File(cacheDir, "gen-reg.sktb")
+        val password = "gen-reg-password".toCharArray()
+        val today = LocalDate.of(2026, 4, 10)
+
+        try {
+            runTest(testDispatcher) {
+                val repo = LedgerRepository(db)
+                val draftStore = DraftStore(db)
+                val service = FullLedgerBackupService(appContext(), db, cacheDir)
+
+                repo.createAccount(
+                    "c_acc",
+                    Account("acc_cash", "Наличные", AccountKind.CASH, openingMinor = 100_000L, openingOn = LocalDate.of(2026, 4, 1), isPrimary = true),
+                )
+                repo.recordExpense(
+                    commandId = "c_op1",
+                    operationId = "op_1",
+                    accountId = "acc_cash",
+                    amountMinor = 10_000L,
+                    occurredOn = today,
+                    note = "Исходная",
+                )
+
+                // Export generation 1 snapshot.
+                service.exportToFile(backupFile, password, limits = fastLimits)
+
+                // Open an edit form AND a new-draft form BEFORE restore (both capture generation = 1).
+                val staleEditVm = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
+                staleEditVm.openForEdit("op_1")
+                advanceUntilIdle()
+                assertEquals("100", staleEditVm.state.value.amountRaw)
+
+                val draftHandle = SavedStateHandle()
+                val staleNewVm = OperationEditorViewModel(repo, draftStore, draftHandle) { today }
+                staleNewVm.openNew("acc_cash", OperationKind.EXPENSE)
+                advanceUntilIdle()
+                staleNewVm.onAmountChange("55")
+                staleNewVm.onNoteChange("Старый черновик")
+                advanceUntilIdle()
+                val oldDraftId = draftHandle.get<String>(OperationEditorViewModel.KEY_DRAFT_ID)!!
+                assertNotNull(draftStore.loadDraft(oldDraftId))
+
+                // Perform restore -> generation advances from 1 to 2, drafts & receipts cleared.
+                val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+                val restoreRes = service.confirmRestore(preview, limits = fastLimits)
+                assertEquals(2L, restoreRes.newGeneration)
+                assertNull(draftStore.loadDraft(oldDraftId))
+
+                val stateRightAfterRestore = captureFullState(db)
+
+                // 1. Stale edit form from generation 1 tries to submit -> rejected, DB untouched!
+                staleEditVm.onAmountChange("999")
+                staleEditVm.submit()
+                advanceUntilIdle()
+                assertNull(staleEditVm.state.value.savedOperationId)
+                assertNotNull(staleEditVm.state.value.error)
+                assertEquals(stateRightAfterRestore, captureFullState(db))
+
+                // 2. Stale edit form tries to cancel operation -> rejected, DB untouched!
+                staleEditVm.cancelEditingOperation()
+                advanceUntilIdle()
+                assertFalse(db.operationDao().getById("op_1")!!.cancelled)
+                assertEquals(stateRightAfterRestore, captureFullState(db))
+
+                // 3. Stale new-draft form from generation 1 tries to submit -> rejected, DB untouched!
+                staleNewVm.submit()
+                advanceUntilIdle()
+                assertNull(staleNewVm.state.value.savedOperationId)
+                assertNotNull(staleNewVm.state.value.error)
+                assertEquals(stateRightAfterRestore, captureFullState(db))
+
+                // 4. Stale DraftStore.saveDraft with old generation = 1 returns false and does not persist.
+                val staleSaved = draftStore.saveDraft(
+                    DraftEntity(
+                        id = oldDraftId,
+                        kind = OperationKind.EXPENSE.name,
+                        amountRaw = "55",
+                        accountId = "acc_cash",
+                        targetAccountId = null,
+                        categoryId = null,
+                        occurredOn = today.toString(),
+                        note = "Не должен сохраниться",
+                        feeRaw = "",
+                        updatedAtEpochMs = 9999L,
+                    ),
+                    expectedGeneration = 1L,
+                )
+                assertFalse(staleSaved)
+                assertNull(draftStore.loadDraft(oldDraftId))
+
+                // 5. Deferred repository commands with old expectedGeneration = 1 are rejected!
+                assertGenerationMismatch {
+                    repo.recordExpense("cmd_old_1", "op_old_1", accountId = "acc_cash", amountMinor = 1_000L, occurredOn = today, expectedGeneration = 1L)
+                }
+                assertGenerationMismatch {
+                    repo.editOperation("cmd_old_2", "op_1", expectedVersion = 1L, expectedGeneration = 1L, newAmountMinor = 2_000L)
+                }
+                assertGenerationMismatch {
+                    repo.cancelOperation("cmd_old_3", "op_1", expectedVersion = 1L, expectedGeneration = 1L)
+                }
+                assertGenerationMismatch {
+                    repo.updateViewSettings(recentLimit = 30, expectedGeneration = 1L)
+                }
+                assertGenerationMismatch {
+                    repo.resetHomeViewSettings(expectedGeneration = 1L)
+                }
+                assertEquals(stateRightAfterRestore, captureFullState(db))
+
+                // 6. In NEW generation (2): same commandId with same payload is idempotent; different payload conflicts!
+                val firstOutcome = repo.recordExpense(
+                    commandId = "cmd_gen2_same",
+                    operationId = "op_gen2_1",
+                    accountId = "acc_cash",
+                    amountMinor = 3_500L,
+                    occurredOn = today,
+                    note = "Покупка в новом поколении",
+                    expectedGeneration = 2L,
+                )
+                assertFalse(firstOutcome.replayed)
+                assertEquals(2L, firstOutcome.generation)
+
+                val replayOutcome = repo.recordExpense(
+                    commandId = "cmd_gen2_same",
+                    operationId = "op_gen2_1",
+                    accountId = "acc_cash",
+                    amountMinor = 3_500L,
+                    occurredOn = today,
+                    note = "Покупка в новом поколении",
+                    expectedGeneration = 2L,
+                )
+                assertTrue(replayOutcome.replayed)
+                assertEquals(firstOutcome.resultId, replayOutcome.resultId)
+                assertEquals(2, db.operationDao().getAll().size)
+
+                try {
+                    repo.recordExpense(
+                        commandId = "cmd_gen2_same",
+                        operationId = "op_gen2_1",
+                        accountId = "acc_cash",
+                        amountMinor = 9_900L, // changed payload!
+                        occurredOn = today,
+                        note = "Другой payload",
+                        expectedGeneration = 2L,
+                    )
+                    fail("Expected CommandConflictException for same commandId with different payload")
+                } catch (_: CommandConflictException) {
+                    // expected
+                }
+                assertEquals(2, db.operationDao().getAll().size)
+            }
+        } finally {
+            db.close()
+            cacheDir.deleteRecursively()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun bankIdAndAllocationsSurviveRestoreAndReimportWithoutReceiptsCreatesZeroDuplicates() = runTest {
+        val srcDb = newInMemoryDb()
+        val restoredDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-bankid-")
+        val backupFile = File(cacheDir, "bankid.sktb")
+        val password = "bankid-password-2026".toCharArray()
+        val d1 = LocalDate.of(2026, 4, 1)
+        val d2 = LocalDate.of(2026, 4, 2)
+
+        try {
+            val srcRepo = LedgerRepository(srcDb)
+            srcRepo.createAccount("c1", Account("acc_mbank", "MBANK", AccountKind.MBANK, openingMinor = 100_000L, openingOn = d1))
+            srcRepo.createCategory("c2", Category("cat_coffee", "Кофе", CategoryKind.EXPENSE))
+
+            srcRepo.recordExpense(
+                commandId = "c3",
+                operationId = "op_manual_150",
+                postingId = "post_manual_150",
+                accountId = "acc_mbank",
+                amountMinor = 15_000L,
+                occurredOn = d2,
+                categoryId = "cat_coffee",
+                note = "Утренний латте",
+                postedOn = d2,
+            )
+
+            val m1 = srcRepo.getDatasetMeta()
+            val imp1 = srcRepo.commitStatementImport(
+                StatementImportCommand(
+                    commandId = "cmd_imp_orig",
+                    batchId = "batch_orig",
+                    reconciliationId = "rec_orig",
+                    accountId = "acc_mbank",
+                    periodStart = d1,
+                    periodEnd = d2,
+                    fileFingerprint = "sha256:t14-repeat",
+                    parserVersion = 1,
+                    statementOpeningMinor = 100_000L,
+                    statementClosingMinor = 70_000L,
+                    expectedGeneration = m1.generation,
+                    expectedRevision = m1.revision,
+                    rows = listOf(
+                        ImportRowSpec(
+                            rowId = "orig_r1",
+                            sheetName = "Выписка",
+                            rowNumber = 3,
+                            occurredOn = d2,
+                            postedOn = d2,
+                            bankId = "000101",
+                            signedMinor = -15_000L,
+                            description = "Кофейня",
+                            decision = ImportRowDecision.LINKED,
+                            existingAllocations = listOf("post_manual_150" to -15_000L),
+                        ),
+                        ImportRowSpec(
+                            rowId = "orig_r2",
+                            sheetName = "Выписка",
+                            rowNumber = 4,
+                            occurredOn = d2,
+                            postedOn = d2,
+                            bankId = "000102",
+                            signedMinor = -15_000L,
+                            description = "Кофейня #2",
+                            decision = ImportRowDecision.NEW,
+                            newOperationId = "op_imp_150",
+                            newPostingId = "post_imp_150",
+                            newCategoryId = "cat_coffee",
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(1, imp1.createdOperationsCount)
+            assertEquals(ReconciliationStatus.RECONCILED, imp1.reconciliation.status)
+
+            // Export and restore into clean DB (which will have ZERO receipts!).
+            FullLedgerBackupService(appContext(), srcDb, cacheDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            val restoredService = FullLedgerBackupService(appContext(), restoredDb, cacheDir)
+            val preview = restoredService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            restoredService.confirmRestore(preview, limits = fastLimits)
+
+            assertEquals("Receipts must be empty after restore", 0, countRows(restoredDb, "receipts"))
+            val restoredRows = restoredDb.importDao().getAllRows()
+            assertEquals(setOf("000101", "000102"), restoredRows.map { it.bankId }.toSet())
+            assertEquals(2, restoredDb.importDao().getAllAllocations().size)
+
+            // Re-import the exact same statement AFTER restore (new commandId, new batchId, decision=NEW, no receipts!).
+            val restoredRepo = LedgerRepository(restoredDb)
+            val mAfter = restoredRepo.getDatasetMeta()
+            val repeatOutcome = restoredRepo.commitStatementImport(
+                StatementImportCommand(
+                    commandId = "cmd_imp_after_restore",
+                    batchId = "batch_after_restore",
+                    reconciliationId = "rec_after_restore",
+                    accountId = "acc_mbank",
+                    periodStart = d1,
+                    periodEnd = d2,
+                    fileFingerprint = "sha256:t14-repeat",
+                    parserVersion = 1,
+                    statementOpeningMinor = 100_000L,
+                    statementClosingMinor = 70_000L,
+                    expectedGeneration = mAfter.generation,
+                    expectedRevision = mAfter.revision,
+                    rows = listOf(
+                        ImportRowSpec("rep_r1", "Выписка", 0, 3, d2, d2, "000101", signedMinor = -15_000L, description = "Кофейня", decision = ImportRowDecision.NEW),
+                        ImportRowSpec("rep_r2", "Выписка", 0, 4, d2, d2, "000102", signedMinor = -15_000L, description = "Кофейня #2", decision = ImportRowDecision.NEW),
+                    ),
+                ),
+            )
+            assertEquals(0, repeatOutcome.createdOperationsCount)
+            assertEquals(ReconciliationStatus.RECONCILED, repeatOutcome.reconciliation.status)
+            assertEquals(2, restoredDb.operationDao().getAll().size)
+
+            val accountsById = restoredDb.accountDao().getAll().map { it.toDomain() }.associateBy { it.id }
+            val opsById = restoredDb.operationDao().getAll().map { it.toDomain() }.associateBy { it.id }
+            val postings = restoredDb.postingDao().getAll().map { it.toDomain() }
+            assertEquals(30_000L, LedgerCalculator.periodSummary(accountsById, opsById, postings, d1, d2).netExpenseMinor)
+            assertEquals("Утренний латте", restoredDb.operationDao().getById("op_manual_150")?.note)
+        } finally {
+            srcDb.close()
+            restoredDb.close()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    private suspend fun assertBackupFails(expectedCode: BackupErrorCode, block: suspend () -> Unit) {
+        try {
+            block()
+            fail("Expected BackupException($expectedCode)")
+        } catch (e: BackupException) {
+            assertEquals(expectedCode, e.code)
+        }
+    }
+
+    private suspend fun assertGenerationMismatch(block: suspend () -> Unit) {
+        try {
+            block()
+            fail("Expected GenerationMismatchException")
+        } catch (_: GenerationMismatchException) {
+            // expected
+        }
+    }
+}

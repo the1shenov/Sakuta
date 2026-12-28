@@ -1,0 +1,1005 @@
+package com.the1shenov.sakuta.backup
+
+import android.content.Context
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
+import com.the1shenov.sakuta.data.DatasetEntity
+import com.the1shenov.sakuta.data.SakutaDatabase
+import com.the1shenov.sakuta.domain.CheckedMoneyMath
+import com.the1shenov.sakuta.domain.GenerationMismatchException
+import com.the1shenov.sakuta.domain.LedgerConstants
+import com.the1shenov.sakuta.domain.StaleRevisionException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.math.BigInteger
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.SecureRandom
+import java.time.Instant
+import java.time.format.DateTimeFormatter
+import java.util.Arrays
+import java.util.Locale
+import java.util.UUID
+import kotlin.coroutines.coroutineContext
+
+enum class BackupProgressPhase {
+    READING_DATABASE,
+    SERIALIZING,
+    ENCRYPTING,
+    DECRYPTING,
+    PARSING,
+    VERIFYING_TEMP_DB,
+    CREATING_SAFETY_BACKUP,
+    APPLYING_RESTORE,
+    COMPLETED,
+}
+
+data class BackupProgress(
+    val phase: BackupProgressPhase,
+    val bytesProcessed: Long = 0L,
+    val totalBytes: Long = 0L,
+)
+
+data class BackupExportResult(
+    val exportedAtEpochMs: Long,
+    val plaintextBytes: Long,
+    val encryptedBytes: Long,
+    val counts: SnapshotCounts,
+    val totals: SnapshotTotals,
+)
+
+data class LedgerSummaryStats(
+    val accountsCount: Int,
+    val activeAccountsCount: Int,
+    val categoriesCount: Int,
+    val operationsCount: Int,
+    val activeOperationsCount: Int,
+    val importBatchesCount: Int,
+    val reconciliationsCount: Int,
+    val activeAccountsBalanceMinor: Long,
+    val allAccountsBalanceMinor: Long,
+)
+
+data class RestoreDiff(
+    val current: LedgerSummaryStats,
+    val backup: LedgerSummaryStats,
+    val differences: List<String>,
+)
+
+data class RestorePreview(
+    val exportedAtEpochMs: Long,
+    val currency: String,
+    val snapshotFormatVersion: Int,
+    val capturedGeneration: Long,
+    val capturedRevision: Long,
+    val backupCounts: SnapshotCounts,
+    val backupTotals: SnapshotTotals,
+    val diff: RestoreDiff,
+    internal val snapshot: FullLedgerSnapshot,
+)
+
+data class RestoreResult(
+    val newGeneration: Long,
+    val newRevision: Long,
+    val restoredAtEpochMs: Long,
+    val counts: SnapshotCounts,
+    val totals: SnapshotTotals,
+)
+
+class SafetyBackupFailedException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
+
+/**
+ * S4.1 full encrypted backup & two-phase restore service for Room v2.
+ *
+ * Guarantees (AGENTS.md §6, T10, T14):
+ * - Portable SKTB v1 container via [BackupContainer] (PBKDF2-HMAC-SHA256 + chunked AES-256-GCM,
+ *   64 KiB chunks, 32 MiB limit, no Android Keystore / Google / APK signing key dependency).
+ * - Consistent logical snapshot of all 9 working Room v2 tables read in a SINGLE Room transaction
+ *   (excludes `drafts`, `receipts`, active commands, and `s0_probe_entries`; never copies `.db`
+ *   separately from WAL).
+ * - Phase 1 ([prepareRestorePreview]): decrypts into private [cacheDir] temp file (deleted in
+ *   `finally`), parses strictly via [FullLedgerSnapshotCodec], loads into a temporary Room v2 DB
+ *   to verify `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, counts, and balances, computes
+ *   structured diff, and captures `generation` + `revision`.
+ * - Phase 2 ([confirmRestore]): verifies `generation` + `revision` match preview, creates AND
+ *   verifies an encrypted safety backup of current live data in private [cacheDir] (aborting on
+ *   any failure), then replaces all working tables, clears `drafts` + `receipts`, and increments
+ *   local `generation` (`currentGeneration + 1`, `revision = 1`) in ONE atomic Room transaction.
+ * - Never logs passwords or financial data; never leaves plaintext in public directories.
+ */
+class FullLedgerBackupService(
+    private val context: Context,
+    private val db: SakutaDatabase,
+    private val cacheDir: File = context.cacheDir,
+    private val clockEpochMs: () -> Long = System::currentTimeMillis,
+    private val freeSpaceProvider: FreeSpaceProvider = FreeSpaceProvider { dir -> dir.usableSpace },
+) {
+
+    fun defaultBackupFileName(epochMs: Long = clockEpochMs()): String =
+        Companion.defaultBackupFileName(epochMs)
+
+    suspend fun exportToFile(
+        destinationFile: File,
+        password: CharArray,
+        limits: BackupLimits = BackupLimits(),
+        onProgress: (BackupProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): BackupExportResult = withContext(Dispatchers.IO) {
+        validateExportInputs(password, limits)
+        val checkCancel = cancelChecker(isCancelled)
+        checkCancel()
+
+        onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
+        val snapshot = readSnapshotInSingleTransaction()
+        checkCancel()
+
+        ensureDirExists(cacheDir)
+        val destParent = destinationFile.parentFile ?: File(".")
+        ensureDirExists(destParent)
+
+        val plainTemp = File.createTempFile("sakuta-plain-", ".tmp", cacheDir)
+        val encTemp = File.createTempFile("sakuta-enc-", ".tmp", destParent)
+        try {
+            val plaintextBytes = serializeSnapshotToTempFile(
+                snapshot = snapshot,
+                tempFile = plainTemp,
+                limits = limits,
+                onProgress = onProgress,
+                checkCancel = checkCancel,
+            )
+
+            checkFreeSpace(destParent, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
+
+            val encryptedBytes = encryptTempFileToFile(
+                plainTemp = plainTemp,
+                plaintextBytes = plaintextBytes,
+                encTemp = encTemp,
+                password = password,
+                limits = limits,
+                onProgress = onProgress,
+                checkCancel = checkCancel,
+            )
+
+            checkCancel()
+            moveAtomicallyOrReplace(encTemp, destinationFile)
+            onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
+
+            BackupExportResult(
+                exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                plaintextBytes = plaintextBytes,
+                encryptedBytes = encryptedBytes,
+                counts = snapshot.counts,
+                totals = snapshot.totals,
+            )
+        } catch (t: Throwable) {
+            encTemp.delete()
+            throw t
+        } finally {
+            plainTemp.delete()
+        }
+    }
+
+    suspend fun exportToStream(
+        outputStream: OutputStream,
+        password: CharArray,
+        limits: BackupLimits = BackupLimits(),
+        onProgress: (BackupProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): BackupExportResult = withContext(Dispatchers.IO) {
+        validateExportInputs(password, limits)
+        val checkCancel = cancelChecker(isCancelled)
+        checkCancel()
+
+        onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
+        val snapshot = readSnapshotInSingleTransaction()
+        checkCancel()
+
+        ensureDirExists(cacheDir)
+        val plainTemp = File.createTempFile("sakuta-plain-", ".tmp", cacheDir)
+        val encTemp = File.createTempFile("sakuta-enc-", ".tmp", cacheDir)
+        try {
+            val plaintextBytes = serializeSnapshotToTempFile(
+                snapshot = snapshot,
+                tempFile = plainTemp,
+                limits = limits,
+                onProgress = onProgress,
+                checkCancel = checkCancel,
+            )
+
+            checkFreeSpace(cacheDir, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
+
+            val encryptedBytes = encryptTempFileToFile(
+                plainTemp = plainTemp,
+                plaintextBytes = plaintextBytes,
+                encTemp = encTemp,
+                password = password,
+                limits = limits,
+                onProgress = onProgress,
+                checkCancel = checkCancel,
+            )
+
+            checkCancel()
+            encTemp.inputStream().buffered(64 * 1024).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    checkCancel()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    outputStream.write(buf, 0, n)
+                }
+                outputStream.flush()
+            }
+
+            onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
+            BackupExportResult(
+                exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                plaintextBytes = plaintextBytes,
+                encryptedBytes = encryptedBytes,
+                counts = snapshot.counts,
+                totals = snapshot.totals,
+            )
+        } finally {
+            plainTemp.delete()
+            encTemp.delete()
+        }
+    }
+
+    suspend fun prepareRestorePreview(
+        sourceFile: File,
+        password: CharArray,
+        limits: BackupLimits = BackupLimits(),
+        onProgress: (BackupProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): RestorePreview = withContext(Dispatchers.IO) {
+        sourceFile.inputStream().buffered(64 * 1024).use { input ->
+            prepareRestorePreviewInternal(
+                inputStream = input,
+                password = password,
+                limits = limits,
+                onProgress = onProgress,
+                isCancelled = isCancelled,
+            )
+        }
+    }
+
+    suspend fun prepareRestorePreview(
+        inputStream: InputStream,
+        password: CharArray,
+        limits: BackupLimits = BackupLimits(),
+        onProgress: (BackupProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): RestorePreview = withContext(Dispatchers.IO) {
+        prepareRestorePreviewInternal(
+            inputStream = inputStream,
+            password = password,
+            limits = limits,
+            onProgress = onProgress,
+            isCancelled = isCancelled,
+        )
+    }
+
+    private suspend fun prepareRestorePreviewInternal(
+        inputStream: InputStream,
+        password: CharArray,
+        limits: BackupLimits,
+        onProgress: (BackupProgress) -> Unit,
+        isCancelled: () -> Boolean,
+    ): RestorePreview {
+        if (password.isEmpty()) {
+            throw BackupException(BackupErrorCode.EMPTY_PASSWORD, "Пароль не может быть пустым")
+        }
+        val checkCancel = cancelChecker(isCancelled)
+        checkCancel()
+
+        ensureDirExists(cacheDir)
+        val decryptedTemp = File.createTempFile("sakuta-dec-", ".tmp", cacheDir)
+        try {
+            onProgress(BackupProgress(BackupProgressPhase.DECRYPTING))
+            val decryptedBytes = decryptedTemp.outputStream().buffered(64 * 1024).use { rawOut ->
+                val trackedOut = ProgressCancelOutputStream(
+                    delegate = rawOut,
+                    maxBytes = limits.maxPayloadBytes,
+                    checkCancel = checkCancel,
+                    onBytes = { processed ->
+                        onProgress(BackupProgress(BackupProgressPhase.DECRYPTING, processed, 0L))
+                    },
+                )
+                val cancelIn = CancelCheckingInputStream(inputStream, checkCancel)
+                BackupContainer.decrypt(
+                    input = cancelIn,
+                    output = trackedOut,
+                    password = password,
+                    limits = limits,
+                    targetDirectoryForSpaceCheck = cacheDir,
+                    freeSpaceProvider = freeSpaceProvider,
+                )
+            }
+
+            checkCancel()
+            onProgress(BackupProgress(BackupProgressPhase.PARSING, 0L, decryptedBytes))
+            val snapshot = decryptedTemp.inputStream().buffered(64 * 1024).use { plainIn ->
+                FullLedgerSnapshotCodec.decodeAndValidate(
+                    input = plainIn,
+                    checkCancelled = checkCancel,
+                )
+            }
+
+            checkCancel()
+            onProgress(BackupProgress(BackupProgressPhase.VERIFYING_TEMP_DB))
+            verifySnapshotInTemporaryRoomDb(snapshot, limits, checkCancel)
+
+            checkCancel()
+            val (currentDataset, currentSnapshot) = readLiveStateForPreview()
+            val diff = computeDiff(currentSnapshot, snapshot)
+
+            onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+            return RestorePreview(
+                exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                currency = snapshot.currency,
+                snapshotFormatVersion = snapshot.snapshotFormatVersion,
+                capturedGeneration = currentDataset.generation,
+                capturedRevision = currentDataset.revision,
+                backupCounts = snapshot.counts,
+                backupTotals = snapshot.totals,
+                diff = diff,
+                snapshot = snapshot,
+            )
+        } finally {
+            decryptedTemp.delete()
+        }
+    }
+
+    suspend fun confirmRestore(
+        preview: RestorePreview,
+        safetyBackupPassword: CharArray? = null,
+        limits: BackupLimits = BackupLimits(),
+        onProgress: (BackupProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): RestoreResult = withContext(Dispatchers.IO) {
+        val checkCancel = cancelChecker(isCancelled)
+        checkCancel()
+
+        // Pre-flight generation & revision check before doing safety backup work.
+        val (preDataset, currentLiveSnapshot) = readLiveStateForPreview()
+        ensurePreviewMatchesLive(preview, preDataset)
+        checkCancel()
+
+        // Mandatory safety backup of current live data in private cache BEFORE mutating live DB.
+        onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
+        val safetyFile = createAndVerifySafetyBackup(
+            liveSnapshot = currentLiveSnapshot,
+            safetyBackupPassword = safetyBackupPassword,
+            limits = limits,
+            checkCancel = checkCancel,
+        )
+
+        try {
+            checkCancel()
+            onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
+
+            val result = db.withTransaction {
+                val existingDataset = db.datasetDao().get()
+                val liveDataset = existingDataset ?: DatasetEntity(
+                    id = 1,
+                    generation = 1L,
+                    revision = 0L,
+                    updatedAtEpochMs = clockEpochMs(),
+                ).also { db.datasetDao().insert(it) }
+
+                // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
+                ensurePreviewMatchesLive(preview, liveDataset)
+
+                // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
+                db.importDao().deleteAllAllocations()
+                db.reconciliationDao().deleteAll()
+                db.importDao().deleteAllRows()
+                db.importDao().deleteAllBatches()
+                db.postingDao().deleteAll()
+                db.operationDao().clearOriginalLinks()
+                db.operationDao().deleteAll()
+                db.categoryDao().deleteAll()
+                db.accountDao().deleteAll()
+                db.settingsDao().deleteAll()
+                db.draftDao().deleteAll()
+                db.receiptDao().deleteAll()
+
+                // 2. Insert all validated working tables in FK-safe order.
+                val snap = preview.snapshot
+                if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
+                if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
+                if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
+                if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
+                if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
+                if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
+                if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
+                if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
+                if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
+
+                // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
+                val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
+                val now = clockEpochMs()
+                db.datasetDao().update(
+                    liveDataset.copy(
+                        generation = nextGeneration,
+                        revision = 1L,
+                        updatedAtEpochMs = now,
+                    ),
+                )
+
+                RestoreResult(
+                    newGeneration = nextGeneration,
+                    newRevision = 1L,
+                    restoredAtEpochMs = now,
+                    counts = snap.counts,
+                    totals = snap.totals,
+                )
+            }
+
+            onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+            result
+        } finally {
+            safetyFile.delete()
+        }
+    }
+
+    // ---- Internal helpers ----
+
+    private fun validateExportInputs(password: CharArray, limits: BackupLimits) {
+        if (password.isEmpty()) {
+            throw BackupException(BackupErrorCode.EMPTY_PASSWORD, "Пароль не может быть пустым")
+        }
+        limits.validateForEncrypt()
+    }
+
+    private suspend fun readSnapshotInSingleTransaction(): FullLedgerSnapshot = db.withTransaction {
+        val accounts = db.accountDao().getAll()
+        val categories = db.categoryDao().getAll()
+        val operations = db.operationDao().getAll()
+        val postings = db.postingDao().getAll()
+        val batches = db.importDao().getAllBatches()
+        val rows = db.importDao().getAllRows()
+        val allocations = db.importDao().getAllAllocations()
+        val reconciliations = db.reconciliationDao().getAll()
+        val settings = db.settingsDao().get()
+
+        val counts = FullLedgerSnapshotCodec.computeCounts(
+            accounts, categories, operations, postings, batches, rows, allocations, reconciliations, settings,
+        )
+        val totals = FullLedgerSnapshotCodec.computeTotals(accounts, operations, postings)
+        FullLedgerSnapshot(
+            snapshotFormatVersion = FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION,
+            exportedAtEpochMs = clockEpochMs(),
+            currency = LedgerConstants.CURRENCY_KGS,
+            counts = counts,
+            totals = totals,
+            accounts = accounts,
+            categories = categories,
+            operations = operations,
+            postings = postings,
+            importBatches = batches,
+            importRows = rows,
+            allocations = allocations,
+            reconciliations = reconciliations,
+            settings = settings,
+        )
+    }
+
+    private suspend fun readLiveStateForPreview(): Pair<DatasetEntity, FullLedgerSnapshot> = db.withTransaction {
+        val dataset = db.datasetDao().get() ?: DatasetEntity(
+            id = 1,
+            generation = 1L,
+            revision = 0L,
+            updatedAtEpochMs = 0L,
+        )
+        val accounts = db.accountDao().getAll()
+        val categories = db.categoryDao().getAll()
+        val operations = db.operationDao().getAll()
+        val postings = db.postingDao().getAll()
+        val batches = db.importDao().getAllBatches()
+        val rows = db.importDao().getAllRows()
+        val allocations = db.importDao().getAllAllocations()
+        val reconciliations = db.reconciliationDao().getAll()
+        val settings = db.settingsDao().get()
+
+        val counts = FullLedgerSnapshotCodec.computeCounts(
+            accounts, categories, operations, postings, batches, rows, allocations, reconciliations, settings,
+        )
+        val totals = FullLedgerSnapshotCodec.computeTotals(accounts, operations, postings)
+        val snap = FullLedgerSnapshot(
+            snapshotFormatVersion = FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION,
+            exportedAtEpochMs = dataset.updatedAtEpochMs,
+            currency = LedgerConstants.CURRENCY_KGS,
+            counts = counts,
+            totals = totals,
+            accounts = accounts,
+            categories = categories,
+            operations = operations,
+            postings = postings,
+            importBatches = batches,
+            importRows = rows,
+            allocations = allocations,
+            reconciliations = reconciliations,
+            settings = settings,
+        )
+        dataset to snap
+    }
+
+    private fun serializeSnapshotToTempFile(
+        snapshot: FullLedgerSnapshot,
+        tempFile: File,
+        limits: BackupLimits,
+        onProgress: (BackupProgress) -> Unit,
+        checkCancel: () -> Unit,
+    ): Long {
+        checkFreeSpace(tempFile.parentFile ?: cacheDir, limits.freeSpaceSafetyMarginBytes)
+        onProgress(BackupProgress(BackupProgressPhase.SERIALIZING))
+        var bytesWritten = 0L
+        tempFile.outputStream().buffered(64 * 1024).use { rawOut ->
+            val trackedOut = ProgressCancelOutputStream(
+                delegate = rawOut,
+                maxBytes = limits.maxPayloadBytes,
+                checkCancel = checkCancel,
+                onBytes = { written ->
+                    bytesWritten = written
+                    onProgress(BackupProgress(BackupProgressPhase.SERIALIZING, written, 0L))
+                },
+            )
+            FullLedgerSnapshotCodec.encode(snapshot, trackedOut, checkCancelled = checkCancel)
+            trackedOut.flush()
+            bytesWritten = trackedOut.bytesWritten
+        }
+        return bytesWritten
+    }
+
+    private fun encryptTempFileToFile(
+        plainTemp: File,
+        plaintextBytes: Long,
+        encTemp: File,
+        password: CharArray,
+        limits: BackupLimits,
+        onProgress: (BackupProgress) -> Unit,
+        checkCancel: () -> Unit,
+    ): Long {
+        onProgress(BackupProgress(BackupProgressPhase.ENCRYPTING, 0L, plaintextBytes))
+        plainTemp.inputStream().buffered(64 * 1024).use { rawIn ->
+            val progressIn = ProgressCancelInputStream(
+                delegate = rawIn,
+                checkCancel = checkCancel,
+                onBytes = { read ->
+                    onProgress(BackupProgress(BackupProgressPhase.ENCRYPTING, read, plaintextBytes))
+                },
+            )
+            encTemp.outputStream().buffered(64 * 1024).use { out ->
+                BackupContainer.encrypt(
+                    plaintext = progressIn,
+                    plaintextLength = plaintextBytes,
+                    output = out,
+                    password = password,
+                    limits = limits,
+                )
+            }
+        }
+        return encTemp.length()
+    }
+
+    private suspend fun verifySnapshotInTemporaryRoomDb(
+        snapshot: FullLedgerSnapshot,
+        limits: BackupLimits,
+        checkCancel: () -> Unit,
+    ) {
+        checkFreeSpace(cacheDir, limits.freeSpaceSafetyMarginBytes)
+        val tempDbFile = File(cacheDir, "sakuta-verify-${UUID.randomUUID()}.db")
+        val tempDb = Room.databaseBuilder(
+            context.applicationContext ?: context,
+            SakutaDatabase::class.java,
+            tempDbFile.absolutePath,
+        )
+            .setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
+            .build()
+
+        try {
+            checkCancel()
+            tempDb.withTransaction {
+                if (snapshot.accounts.isNotEmpty()) tempDb.accountDao().insertAll(snapshot.accounts)
+                if (snapshot.categories.isNotEmpty()) tempDb.categoryDao().insertAll(snapshot.categories)
+                if (snapshot.operations.isNotEmpty()) tempDb.operationDao().insertAll(snapshot.operations)
+                if (snapshot.postings.isNotEmpty()) tempDb.postingDao().insertAll(snapshot.postings)
+                if (snapshot.importBatches.isNotEmpty()) tempDb.importDao().insertBatches(snapshot.importBatches)
+                if (snapshot.importRows.isNotEmpty()) tempDb.importDao().insertRows(snapshot.importRows)
+                if (snapshot.allocations.isNotEmpty()) tempDb.importDao().insertAllocations(snapshot.allocations)
+                if (snapshot.reconciliations.isNotEmpty()) tempDb.reconciliationDao().insertAll(snapshot.reconciliations)
+                if (snapshot.settings != null) tempDb.settingsDao().upsert(snapshot.settings.copy(id = 1))
+            }
+
+            checkCancel()
+            val sqliteDb = tempDb.openHelper.readableDatabase
+
+            sqliteDb.query("PRAGMA integrity_check").use { cursor ->
+                val results = ArrayList<String>()
+                while (cursor.moveToNext()) {
+                    results.add(cursor.getString(0) ?: "")
+                }
+                if (results.size != 1 || !results[0].equals("ok", ignoreCase = true)) {
+                    throw BackupException(
+                        BackupErrorCode.INVALID_FORMAT,
+                        "Проверка целостности временной БД (PRAGMA integrity_check) не пройдена",
+                    )
+                }
+            }
+
+            sqliteDb.query("PRAGMA foreign_key_check").use { cursor ->
+                if (cursor.moveToFirst()) {
+                    throw BackupException(
+                        BackupErrorCode.INVALID_FORMAT,
+                        "Обнаружено нарушение внешних ключей (PRAGMA foreign_key_check) во временной БД",
+                    )
+                }
+            }
+
+            checkCancel()
+            // Re-read from temp Room DB and verify counts + financial totals match snapshot metadata.
+            val readAccounts = tempDb.accountDao().getAll()
+            val readCategories = tempDb.categoryDao().getAll()
+            val readOperations = tempDb.operationDao().getAll()
+            val readPostings = tempDb.postingDao().getAll()
+            val readBatches = tempDb.importDao().getAllBatches()
+            val readRows = tempDb.importDao().getAllRows()
+            val readAllocations = tempDb.importDao().getAllAllocations()
+            val readReconciliations = tempDb.reconciliationDao().getAll()
+            val readSettings = tempDb.settingsDao().get()
+
+            val verifiedCounts = FullLedgerSnapshotCodec.computeCounts(
+                readAccounts, readCategories, readOperations, readPostings,
+                readBatches, readRows, readAllocations, readReconciliations, readSettings,
+            )
+            if (verifiedCounts != snapshot.counts) {
+                throw BackupException(
+                    BackupErrorCode.INVALID_FORMAT,
+                    "Количество записей во временной БД не совпадает со снимком",
+                )
+            }
+            val verifiedTotals = FullLedgerSnapshotCodec.computeTotals(readAccounts, readOperations, readPostings)
+            if (verifiedTotals != snapshot.totals) {
+                throw BackupException(
+                    BackupErrorCode.INVALID_FORMAT,
+                    "Финансовые итоги во временной БД не совпадают со снимком",
+                )
+            }
+        } catch (e: BackupException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw BackupException(
+                BackupErrorCode.INVALID_FORMAT,
+                "Ошибка проверки снимка во временной БД: ${e.message}",
+                e,
+            )
+        } finally {
+            runCatching { tempDb.close() }
+            deleteSqliteFiles(tempDbFile)
+        }
+    }
+
+    private fun createAndVerifySafetyBackup(
+        liveSnapshot: FullLedgerSnapshot,
+        safetyBackupPassword: CharArray?,
+        limits: BackupLimits,
+        checkCancel: () -> Unit,
+    ): File {
+        ensureDirExists(cacheDir)
+        val ephemeralPassword = if (safetyBackupPassword != null) {
+            if (safetyBackupPassword.isEmpty()) {
+                throw SafetyBackupFailedException("Пароль страховочной копии не может быть пустым")
+            }
+            safetyBackupPassword.copyOf()
+        } else {
+            generateEphemeralPassword()
+        }
+
+        val plainTemp = File.createTempFile("sakuta-safety-plain-", ".tmp", cacheDir)
+        val safetyFile = File.createTempFile("sakuta-safety-", ".sktb", cacheDir)
+        try {
+            limits.validateForEncrypt()
+            val plaintextBytes = serializeSnapshotToTempFile(
+                snapshot = liveSnapshot,
+                tempFile = plainTemp,
+                limits = limits,
+                onProgress = {},
+                checkCancel = checkCancel,
+            )
+            checkFreeSpace(cacheDir, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
+            encryptTempFileToFile(
+                plainTemp = plainTemp,
+                plaintextBytes = plaintextBytes,
+                encTemp = safetyFile,
+                password = ephemeralPassword,
+                limits = limits,
+                onProgress = {},
+                checkCancel = checkCancel,
+            )
+
+            // Verify header + PBKDF2 + every AES-256-GCM chunk tag + EOF of the safety backup.
+            checkCancel()
+            val verifiedPlainBytes = safetyFile.inputStream().buffered(64 * 1024).use { input ->
+                BackupContainer.decrypt(
+                    input = CancelCheckingInputStream(input, checkCancel),
+                    output = NullOutputStream,
+                    password = ephemeralPassword,
+                    limits = limits,
+                    targetDirectoryForSpaceCheck = null,
+                )
+            }
+            if (verifiedPlainBytes != plaintextBytes) {
+                throw SafetyBackupFailedException("Проверка страховочной копии не подтвердила размер данных")
+            }
+            return safetyFile
+        } catch (e: CancellationException) {
+            safetyFile.delete()
+            throw e
+        } catch (e: BackupException) {
+            safetyFile.delete()
+            if (e.code == BackupErrorCode.INSUFFICIENT_SPACE) {
+                throw e
+            }
+            throw SafetyBackupFailedException("Не удалось создать или проверить страховочную копию: ${e.message}", e)
+        } catch (e: SafetyBackupFailedException) {
+            safetyFile.delete()
+            throw e
+        } catch (t: Throwable) {
+            safetyFile.delete()
+            throw SafetyBackupFailedException("Не удалось создать или проверить страховочную копию: ${t.message}", t)
+        } finally {
+            plainTemp.delete()
+            Arrays.fill(ephemeralPassword, '\u0000')
+        }
+    }
+
+    private fun ensurePreviewMatchesLive(preview: RestorePreview, liveDataset: DatasetEntity) {
+        if (liveDataset.generation != preview.capturedGeneration) {
+            throw GenerationMismatchException(preview.capturedGeneration, liveDataset.generation)
+        }
+        if (liveDataset.revision != preview.capturedRevision) {
+            throw StaleRevisionException(preview.capturedRevision, liveDataset.revision)
+        }
+    }
+
+    private fun computeDiff(current: FullLedgerSnapshot, backup: FullLedgerSnapshot): RestoreDiff {
+        val currentStats = current.toSummaryStats()
+        val backupStats = backup.toSummaryStats()
+        val diffs = ArrayList<String>()
+
+        if (currentStats.accountsCount != backupStats.accountsCount) {
+            diffs.add("Счетов: сейчас ${currentStats.accountsCount}, в копии ${backupStats.accountsCount}")
+        }
+        if (currentStats.activeOperationsCount != backupStats.activeOperationsCount) {
+            diffs.add("Активных операций: сейчас ${currentStats.activeOperationsCount}, в копии ${backupStats.activeOperationsCount}")
+        }
+        if (currentStats.activeAccountsBalanceMinor != backupStats.activeAccountsBalanceMinor) {
+            val delta = BigInteger.valueOf(backupStats.activeAccountsBalanceMinor)
+                .subtract(BigInteger.valueOf(currentStats.activeAccountsBalanceMinor))
+            diffs.add("Итоговый остаток изменится на ${formatSignedMinor(delta)}")
+        }
+        if (currentStats.categoriesCount != backupStats.categoriesCount) {
+            diffs.add("Категорий: сейчас ${currentStats.categoriesCount}, в копии ${backupStats.categoriesCount}")
+        }
+        if (currentStats.importBatchesCount != backupStats.importBatchesCount) {
+            diffs.add("Импортов выписок: сейчас ${currentStats.importBatchesCount}, в копии ${backupStats.importBatchesCount}")
+        }
+        if (currentStats.reconciliationsCount != backupStats.reconciliationsCount) {
+            diffs.add("Сверок: сейчас ${currentStats.reconciliationsCount}, в копии ${backupStats.reconciliationsCount}")
+        }
+        if (current.settings != backup.settings) {
+            diffs.add("Настройки отображения отличаются")
+        }
+        if (diffs.isEmpty() && (
+                current.accounts.toSet() != backup.accounts.toSet() ||
+                    current.categories.toSet() != backup.categories.toSet() ||
+                    current.operations.toSet() != backup.operations.toSet() ||
+                    current.postings.toSet() != backup.postings.toSet() ||
+                    current.importBatches.toSet() != backup.importBatches.toSet() ||
+                    current.importRows.toSet() != backup.importRows.toSet() ||
+                    current.allocations.toSet() != backup.allocations.toSet() ||
+                    current.reconciliations.toSet() != backup.reconciliations.toSet()
+                )
+        ) {
+            diffs.add("Состав или реквизиты записей отличаются при совпадающих итогах")
+        }
+
+        return RestoreDiff(
+            current = currentStats,
+            backup = backupStats,
+            differences = diffs,
+        )
+    }
+
+    private fun FullLedgerSnapshot.toSummaryStats(): LedgerSummaryStats = LedgerSummaryStats(
+        accountsCount = counts.accounts,
+        activeAccountsCount = totals.activeAccountsCount,
+        categoriesCount = counts.categories,
+        operationsCount = counts.operations,
+        activeOperationsCount = totals.activeOperationsCount,
+        importBatchesCount = counts.importBatches,
+        reconciliationsCount = counts.reconciliations,
+        activeAccountsBalanceMinor = totals.activeAccountsBalanceMinor,
+        allAccountsBalanceMinor = totals.allAccountsBalanceMinor,
+    )
+
+    private fun formatSignedMinor(minor: BigInteger): String {
+        val sign = when {
+            minor > BigInteger.ZERO -> "+"
+            minor < BigInteger.ZERO -> "−"
+            else -> ""
+        }
+        val (whole, frac) = minor.abs().divideAndRemainder(BigInteger.valueOf(100L))
+        return String.format(Locale.US, "%s%s,%02d сом", sign, whole.toString(), frac.toInt())
+    }
+
+    private fun checkFreeSpace(directory: File, requiredBytes: Long) {
+        val usable = freeSpaceProvider.usableSpaceBytes(directory)
+        if (usable < requiredBytes) {
+            throw BackupException(
+                BackupErrorCode.INSUFFICIENT_SPACE,
+                "Недостаточно свободного места (нужно $requiredBytes байт, доступно $usable байт)",
+            )
+        }
+    }
+
+    private suspend fun cancelChecker(isCancelled: () -> Boolean): () -> Unit {
+        val ctx = coroutineContext
+        return {
+            ctx.ensureActive()
+            if (isCancelled()) {
+                throw CancellationException("Операция отменена")
+            }
+        }
+    }
+
+    private fun ensureDirExists(dir: File) {
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+    }
+
+    private fun moveAtomicallyOrReplace(source: File, destination: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
+    private fun deleteSqliteFiles(dbFile: File) {
+        dbFile.delete()
+        File("${dbFile.absolutePath}-wal").delete()
+        File("${dbFile.absolutePath}-shm").delete()
+        File("${dbFile.absolutePath}-journal").delete()
+    }
+
+    private fun generateEphemeralPassword(): CharArray {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val chars = CharArray(bytes.size * 2)
+        val hex = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = hex[v ushr 4]
+            chars[i * 2 + 1] = hex[v and 0x0F]
+        }
+        Arrays.fill(bytes, 0.toByte())
+        return chars
+    }
+
+    private object NullOutputStream : OutputStream() {
+        override fun write(b: Int) = Unit
+        override fun write(b: ByteArray, off: Int, len: Int) = Unit
+    }
+
+    private class CancelCheckingInputStream(
+        delegate: InputStream,
+        private val checkCancel: () -> Unit,
+    ) : FilterInputStream(delegate) {
+        override fun read(): Int {
+            checkCancel()
+            return super.read()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkCancel()
+            return super.read(b, off, len)
+        }
+    }
+
+    private class ProgressCancelInputStream(
+        delegate: InputStream,
+        private val checkCancel: () -> Unit,
+        private val onBytes: (Long) -> Unit,
+    ) : FilterInputStream(delegate) {
+        private var totalRead = 0L
+
+        override fun read(): Int {
+            checkCancel()
+            val v = super.read()
+            if (v >= 0) {
+                totalRead += 1L
+                if (totalRead and 0xFFFFL == 0L) onBytes(totalRead)
+            }
+            return v
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkCancel()
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                totalRead += n.toLong()
+                onBytes(totalRead)
+            }
+            return n
+        }
+    }
+
+    private class ProgressCancelOutputStream(
+        delegate: OutputStream,
+        private val maxBytes: Long,
+        private val checkCancel: () -> Unit,
+        private val onBytes: (Long) -> Unit,
+    ) : FilterOutputStream(delegate) {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            checkCancel()
+            checkLimit(1L)
+            out.write(b)
+            bytesWritten += 1L
+            if (bytesWritten and 0xFFFFL == 0L) onBytes(bytesWritten)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            checkCancel()
+            checkLimit(len.toLong())
+            out.write(b, off, len)
+            bytesWritten += len.toLong()
+            onBytes(bytesWritten)
+        }
+
+        private fun checkLimit(delta: Long) {
+            if (bytesWritten + delta > maxBytes) {
+                throw BackupException(
+                    BackupErrorCode.LIMIT_EXCEEDED,
+                    "Размер снимка превышает лимит ($maxBytes байт)",
+                )
+            }
+        }
+    }
+
+    companion object {
+        private val FILE_NAME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmm", Locale.US)
+
+        fun defaultBackupFileName(epochMs: Long = System.currentTimeMillis()): String {
+            val zdt = Instant.ofEpochMilli(epochMs).atZone(LedgerConstants.BISHKEK_ZONE)
+            return "sakuta-backup-${FILE_NAME_FORMATTER.format(zdt)}.sktb"
+        }
+    }
+}
