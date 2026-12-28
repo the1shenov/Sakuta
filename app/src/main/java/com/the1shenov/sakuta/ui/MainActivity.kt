@@ -2,59 +2,81 @@ package com.the1shenov.sakuta.ui
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.the1shenov.sakuta.R
 import com.the1shenov.sakuta.SakutaApp
-import com.the1shenov.sakuta.domain.AmountParseError
-import com.the1shenov.sakuta.domain.MoneyParser
+import com.the1shenov.sakuta.domain.OperationKind
+
+private enum class OverlayRoute {
+    NONE,
+    EDITOR,
+    SETTINGS,
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val dao = (application as SakutaApp).database.probeEntryDao()
+        val app = application as SakutaApp
         setContent {
-            SakutaTheme {
-                val vm: ProbeViewModel = viewModel(factory = ProbeViewModel.factory(dao))
-                val state by vm.uiState.collectAsStateWithLifecycle()
-                ProbeScreen(
+            val mainVm: SakutaViewModel = viewModel(factory = SakutaViewModel.factory(app.repository))
+            val editorVm: OperationEditorViewModel = viewModel(
+                factory = OperationEditorViewModel.factory(app.repository, app.draftStore),
+            )
+            val state by mainVm.uiState.collectAsStateWithLifecycle()
+            val editorState by editorVm.state.collectAsStateWithLifecycle()
+
+            SakutaTheme(themeMode = state.settings.themeMode) {
+                SakutaRoot(
                     state = state,
-                    onInputChange = vm::onInputChange,
-                    onSaveClick = vm::onSaveClick,
-                    onRetryReadClick = vm::onRetryReadClick,
+                    editorState = editorState,
+                    mainVm = mainVm,
+                    editorVm = editorVm,
                 )
             }
         }
@@ -63,137 +85,302 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ProbeScreen(
-    state: ProbeUiState,
-    onInputChange: (String) -> Unit,
-    onSaveClick: () -> Unit,
-    onRetryReadClick: () -> Unit,
+private fun SakutaRoot(
+    state: SakutaUiState,
+    editorState: OperationEditorState,
+    mainVm: SakutaViewModel,
+    editorVm: OperationEditorViewModel,
 ) {
-    val errorText = when (val err = state.error) {
-        null -> null
-        ProbeInputError.SaveFailed -> stringResource(R.string.error_save)
-        is ProbeInputError.Parse -> when (err.error) {
-            AmountParseError.EMPTY -> stringResource(R.string.error_empty)
-            AmountParseError.INVALID_FORMAT -> stringResource(R.string.error_format)
-            AmountParseError.TOO_MANY_FRACTION_DIGITS -> stringResource(R.string.error_fraction)
-            AmountParseError.ZERO_NOT_ALLOWED -> stringResource(R.string.error_zero)
-            AmountParseError.OVERFLOW -> stringResource(R.string.error_overflow)
+    var overlay by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
+    val historyListState = rememberLazyListState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val openNewOperation: (OperationKind) -> Unit = { initialKind ->
+        val defaultAcc = state.settings.primaryAccountId
+            ?.takeIf { id -> state.activeAccounts.any { it.id == id } }
+            ?: state.activeAccounts.firstOrNull()?.id
+        editorVm.openNew(defaultAcc, initialKind)
+        overlay = OverlayRoute.EDITOR
+    }
+
+    BackHandler(enabled = overlay != OverlayRoute.NONE) {
+        overlay = OverlayRoute.NONE
+    }
+
+    LaunchedEffect(overlay, state.activeAccounts) {
+        mainVm.refreshToday()
+        if (overlay == OverlayRoute.EDITOR) {
+            val defaultAcc = state.settings.primaryAccountId
+                ?.takeIf { id -> state.activeAccounts.any { it.id == id } }
+                ?: state.activeAccounts.firstOrNull()?.id
+            editorVm.restoreIfNeeded(defaultAcc)
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(title = { Text(text = stringResource(R.string.s0_title)) })
-        },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            item(key = "input_form") {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    OutlinedTextField(
-                        value = state.input,
-                        onValueChange = onInputChange,
-                        enabled = !state.isSaving,
-                        label = { Text(stringResource(R.string.amount_label)) },
-                        placeholder = { Text("17,00") },
-                        isError = errorText != null,
-                        supportingText = errorText?.let { msg -> { Text(msg) } },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.headlineLarge,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(onDone = { onSaveClick() }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+    LaunchedEffect(state.actionError, state.actionMessage) {
+        val msg = state.actionError ?: state.actionMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            mainVm.clearBanner()
+        }
+    }
 
-                    Button(
-                        onClick = onSaveClick,
-                        enabled = !state.isSaving,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.save),
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                    }
+    when (overlay) {
+        OverlayRoute.SETTINGS -> {
+            SettingsScreen(
+                state = state,
+                onClose = { overlay = OverlayRoute.NONE },
+                onSetThemeMode = mainVm::setThemeMode,
+                onSetRecentLimit = mainVm::setRecentLimit,
+                onMoveSection = mainVm::moveHomeSection,
+                onResetHomeView = mainVm::resetHomeView,
+                onCreateCategory = mainVm::createCategory,
+                onRenameCategory = mainVm::renameCategory,
+                onArchiveOrDeleteCategory = mainVm::archiveOrDeleteCategory,
+            )
+        }
 
-                    Text(
-                        text = stringResource(R.string.saved_from_db),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+        OverlayRoute.EDITOR -> {
+            OperationEditorScreen(
+                state = editorState,
+                accounts = state.activeAccounts,
+                categories = state.snapshot?.categories.orEmpty(),
+                today = state.homeDate,
+                onClose = { overlay = OverlayRoute.NONE },
+                onKindChange = editorVm::onKindChange,
+                onAmountChange = editorVm::onAmountChange,
+                onAccountChange = editorVm::onAccountChange,
+                onTargetAccountChange = editorVm::onTargetAccountChange,
+                onCategoryChange = editorVm::onCategoryChange,
+                onDateChange = editorVm::onDateChange,
+                onNoteChange = editorVm::onNoteChange,
+                onFeeChange = editorVm::onFeeChange,
+                onSubmit = editorVm::submit,
+                onReloadConflict = editorVm::reloadForEditAfterConflict,
+                onCancelOperation = editorVm::cancelEditingOperation,
+                onCreateRefund = mainVm::createRefund,
+            )
+        }
 
-            when (val entriesState = state.entriesState) {
-                EntriesLoadState.Loading -> {
-                    item(key = "loading") {
-                        Text(
-                            text = stringResource(R.string.loading_db),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                EntriesLoadState.ReadError -> {
-                    item(key = "read_error") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = stringResource(R.string.error_read_db),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            OutlinedButton(
-                                onClick = onRetryReadClick,
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
+        OverlayRoute.NONE -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+            ) {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    topBar = {
+                        TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            title = {
                                 Text(
-                                    text = stringResource(R.string.retry),
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    text = when (state.selectedTab) {
+                                        SakutaTab.HOME -> "Sakuta"
+                                        SakutaTab.HISTORY -> "История"
+                                        SakutaTab.ACCOUNTS -> "Счета"
+                                    },
+                                    fontWeight = FontWeight.Bold,
                                 )
-                            }
-                        }
-                    }
-                }
-                is EntriesLoadState.Loaded -> {
-                    if (entriesState.entries.isEmpty()) {
-                        item(key = "empty") {
-                            Text(
-                                text = stringResource(R.string.empty_list),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            },
+                            actions = {
+                                TextButton(
+                                    onClick = { overlay = OverlayRoute.SETTINGS },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Настройки", color = MaterialTheme.colorScheme.onBackground)
+                                }
+                            },
+                        )
+                    },
+                    snackbarHost = {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier.padding(bottom = 84.dp),
+                        )
+                    },
+                ) { innerPadding ->
+                    Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                        when (state.selectedTab) {
+                            SakutaTab.HOME -> HomeScreen(
+                                state = state,
+                                onSelectAccountFilter = mainVm::setHomeAccountFilter,
+                                onStepMonth = { delta -> mainVm.setHomeDate(state.homeDate.plusMonths(delta.toLong())) },
+                                onQuickAction = openNewOperation,
+                                onOpenAccountsTab = { mainVm.selectTab(SakutaTab.ACCOUNTS) },
+                                onOpenAllHistory = { mainVm.selectTab(SakutaTab.HISTORY) },
+                                onCreateFirstAccount = { name, kind, openingRaw, date ->
+                                    mainVm.createAccount(name, kind, openingRaw, date, makePrimary = true)
+                                },
+                                onOpenSummaryHistory = mainVm::openHistoryFromSummary,
+                                onOpenOperation = { opId ->
+                                    editorVm.openForEdit(opId)
+                                    overlay = OverlayRoute.EDITOR
+                                },
+                                onRetryLoad = mainVm::retryLoad,
+                            )
+
+                            SakutaTab.HISTORY -> HistoryScreen(
+                                state = state,
+                                listState = historyListState,
+                                onUpdateFilter = mainVm::updateHistoryFilter,
+                                onResetFilter = mainVm::resetHistoryFilter,
+                                onOpenOperation = { opId ->
+                                    editorVm.openForEdit(opId)
+                                    overlay = OverlayRoute.EDITOR
+                                },
+                            )
+
+                            SakutaTab.ACCOUNTS -> AccountsScreen(
+                                state = state,
+                                onCreateAccount = { name, kind, openingRaw, date ->
+                                    mainVm.createAccount(name, kind, openingRaw, date)
+                                },
+                                onRenameAccount = mainVm::renameAccount,
+                                onToggleHidden = mainVm::toggleAccountHidden,
+                                onSetPrimary = mainVm::setPrimaryAccount,
+                                onArchiveOrDelete = mainVm::archiveOrDeleteAccount,
                             )
                         }
-                    } else {
-                        items(entriesState.entries, key = { it.id }) { entry ->
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(
-                                        text = MoneyParser.formatKgs(entry.amountMinor),
-                                        style = MaterialTheme.typography.headlineLarge,
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "${entry.amountMinor} тыйынов · #${entry.id}",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
+
+                // iOS-style floating monochrome pill navigation bar with centered "+" button.
+                IosFloatingNavBar(
+                    selectedTab = state.selectedTab,
+                    showAddButton = !state.needsOnboarding && state.snapshot != null,
+                    onSelectTab = mainVm::selectTab,
+                    onAddClick = { openNewOperation(OperationKind.EXPENSE) },
+                    onSettingsClick = { overlay = OverlayRoute.SETTINGS },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                )
             }
         }
+    }
+
+    if (state.promptPrimaryAfterArchive && state.activeAccounts.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = mainVm::dismissPrimaryPrompt,
+            title = { Text("Выберите основной счёт") },
+            text = {
+                Column {
+                    Text("Прежний основной счёт отправлен в архив. Выберите новый основной счёт:")
+                    state.activeAccounts.forEach { acc ->
+                        TextButton(
+                            onClick = { mainVm.setPrimaryAccount(acc.id) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text(acc.name)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = mainVm::dismissPrimaryPrompt) { Text("Позже") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun IosFloatingNavBar(
+    selectedTab: SakutaTab,
+    showAddButton: Boolean,
+    onSelectTab: (SakutaTab) -> Unit,
+    onAddClick: () -> Unit,
+    onSettingsClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val semantic = LocalSakutaColors.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(34.dp),
+        color = semantic.navPillBackground,
+        border = BorderStroke(1.dp, semantic.cardBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IosNavPillItem(
+                label = "Главная",
+                selected = selectedTab == SakutaTab.HOME,
+                onClick = { onSelectTab(SakutaTab.HOME) },
+                modifier = Modifier.weight(1f),
+            )
+            IosNavPillItem(
+                label = "История",
+                selected = selectedTab == SakutaTab.HISTORY,
+                onClick = { onSelectTab(SakutaTab.HISTORY) },
+                modifier = Modifier.weight(1f),
+            )
+            if (showAddButton) {
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                        .semantics { contentDescription = "Добавить операцию" }
+                        .clickable(onClick = onAddClick),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "+",
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+            }
+            IosNavPillItem(
+                label = "Счета",
+                selected = selectedTab == SakutaTab.ACCOUNTS,
+                onClick = { onSelectTab(SakutaTab.ACCOUNTS) },
+                modifier = Modifier.weight(1f),
+            )
+            IosNavPillItem(
+                label = "Опции",
+                selected = false,
+                onClick = onSettingsClick,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun IosNavPillItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent
+    val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = fg,
+            maxLines = 1,
+        )
     }
 }

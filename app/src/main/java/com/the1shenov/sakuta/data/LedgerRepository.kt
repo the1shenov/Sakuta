@@ -2,7 +2,9 @@ package com.the1shenov.sakuta.data
 
 import androidx.room.withTransaction
 import com.the1shenov.sakuta.domain.Account
+import com.the1shenov.sakuta.domain.AccountKind
 import com.the1shenov.sakuta.domain.Allocation
+import com.the1shenov.sakuta.domain.AmountParseResult
 import com.the1shenov.sakuta.domain.BalanceSource
 import com.the1shenov.sakuta.domain.Category
 import com.the1shenov.sakuta.domain.CategoryKind
@@ -11,20 +13,28 @@ import com.the1shenov.sakuta.domain.CommandConflictException
 import com.the1shenov.sakuta.domain.DatasetMeta
 import com.the1shenov.sakuta.domain.DateSemantics
 import com.the1shenov.sakuta.domain.GenerationMismatchException
+import com.the1shenov.sakuta.domain.ImportBatch
 import com.the1shenov.sakuta.domain.ImportRow
 import com.the1shenov.sakuta.domain.ImportRowDecision
 import com.the1shenov.sakuta.domain.LedgerCalculator
 import com.the1shenov.sakuta.domain.LedgerConstants
 import com.the1shenov.sakuta.domain.LedgerValidationException
+import com.the1shenov.sakuta.domain.MoneyParser
+import com.the1shenov.sakuta.domain.Operation
 import com.the1shenov.sakuta.domain.OperationKind
+import com.the1shenov.sakuta.domain.Posting
 import com.the1shenov.sakuta.domain.PostingRole
 import com.the1shenov.sakuta.domain.PostingStatus
+import com.the1shenov.sakuta.domain.Reconciliation
 import com.the1shenov.sakuta.domain.ReconciliationCheckInput
 import com.the1shenov.sakuta.domain.ReconciliationEngine
 import com.the1shenov.sakuta.domain.ReconciliationResult
 import com.the1shenov.sakuta.domain.ReconciliationStatus
 import com.the1shenov.sakuta.domain.StaleRevisionException
 import com.the1shenov.sakuta.domain.VersionConflictException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -141,6 +151,11 @@ class LedgerRepository(
             val recsCount = db.accountDao().countReconciliationsForAccount(accountId)
             if (postingsCount > 0 || batchesCount > 0 || recsCount > 0) {
                 db.accountDao().update(acc.copy(archived = true, isPrimary = false))
+                db.settingsDao().get()?.let { settings ->
+                    if (settings.primaryAccountId == accountId) {
+                        db.settingsDao().upsert(settings.copy(primaryAccountId = null))
+                    }
+                }
                 "archived:$accountId"
             } else {
                 // Clear primary_account_id in settings if it pointed to this unused account.
@@ -461,17 +476,22 @@ class LedgerRepository(
         postedOn: LocalDate? = occurredOn,
         status: PostingStatus = PostingStatus.POSTED,
         expectedGeneration: Long? = null,
+        expectedOriginalVersion: Long? = null,
     ): CommandOutcome {
         val payload = canonicalPayload(
             "v1", "recordRefund", refundOperationId, postingId, originalPurchaseId,
             amountMinor.toString(), occurredOn.toString(), note,
             postedOn?.toString().orEmpty(), status.name,
+            expectedOriginalVersion?.toString().orEmpty(),
         )
         return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
             if (amountMinor <= 0L) throw LedgerValidationException("Сумма возврата должна быть > 0")
             validateNewPostingStatusAndDate(status, postedOn)
             val original = db.operationDao().getById(originalPurchaseId)
                 ?: throw LedgerValidationException("Исходная покупка $originalPurchaseId не найдена")
+            if (expectedOriginalVersion != null && original.version != expectedOriginalVersion) {
+                throw VersionConflictException(originalPurchaseId, expectedOriginalVersion, original.version)
+            }
             if (original.cancelled) {
                 throw LedgerValidationException("Нельзя оформить возврат для отменённой покупки")
             }
@@ -1455,4 +1475,474 @@ class LedgerRepository(
     }
 
     private fun absLong(v: Long): Long = if (v < 0L) CheckedMoneyMath.negateExact(v) else v
+
+    // -------------------------------------------------------------------------
+    // S3: Settings, Account/Category management, Transactional Draft Commit & Snapshot
+    // -------------------------------------------------------------------------
+
+    suspend fun renameAccount(
+        commandId: String,
+        accountId: String,
+        newName: String,
+        expectedGeneration: Long,
+    ): CommandOutcome {
+        val trimmed = newName.trim()
+        val payload = canonicalPayload("v1", "renameAccount", accountId, trimmed)
+        return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
+            if (trimmed.isBlank()) throw LedgerValidationException("Имя счёта не может быть пустым")
+            val acc = db.accountDao().getById(accountId)
+                ?: throw LedgerValidationException("Счёт $accountId не найден")
+            db.accountDao().update(acc.copy(name = trimmed))
+            accountId
+        }
+    }
+
+    suspend fun updateAccountDisplay(
+        commandId: String,
+        accountId: String,
+        hiddenOnHome: Boolean? = null,
+        sortOrder: Int? = null,
+        expectedGeneration: Long,
+    ): CommandOutcome {
+        val payload = canonicalPayload(
+            "v1", "updateAccountDisplay", accountId,
+            hiddenOnHome?.toString().orEmpty(), sortOrder?.toString().orEmpty(),
+        )
+        return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
+            val acc = db.accountDao().getById(accountId)
+                ?: throw LedgerValidationException("Счёт $accountId не найден")
+            db.accountDao().update(
+                acc.copy(
+                    hiddenOnHome = hiddenOnHome ?: acc.hiddenOnHome,
+                    sortOrder = sortOrder ?: acc.sortOrder,
+                ),
+            )
+            accountId
+        }
+    }
+
+    suspend fun setPrimaryAccount(
+        commandId: String,
+        accountId: String?,
+        expectedGeneration: Long,
+    ): CommandOutcome {
+        val payload = canonicalPayload("v1", "setPrimaryAccount", accountId.orEmpty())
+        return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
+            if (accountId != null) {
+                val target = db.accountDao().getById(accountId)
+                    ?: throw LedgerValidationException("Счёт $accountId не найден")
+                if (target.archived) {
+                    throw LedgerValidationException("Архивный счёт нельзя сделать основным")
+                }
+            }
+            val all = db.accountDao().getAll()
+            for (acc in all) {
+                val shouldBePrimary = (acc.id == accountId)
+                if (acc.isPrimary != shouldBePrimary) {
+                    db.accountDao().update(acc.copy(isPrimary = shouldBePrimary))
+                }
+            }
+            val current = ensureSettings()
+            db.settingsDao().upsert(current.copy(primaryAccountId = accountId))
+            accountId.orEmpty()
+        }
+    }
+
+    suspend fun renameCategory(
+        commandId: String,
+        categoryId: String,
+        newName: String,
+        expectedGeneration: Long,
+    ): CommandOutcome {
+        val trimmed = newName.trim()
+        val payload = canonicalPayload("v1", "renameCategory", categoryId, trimmed)
+        return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
+            if (trimmed.isBlank()) throw LedgerValidationException("Имя категории не может быть пустым")
+            val cat = db.categoryDao().getById(categoryId)
+                ?: throw LedgerValidationException("Категория $categoryId не найдена")
+            db.categoryDao().update(cat.copy(name = trimmed))
+            categoryId
+        }
+    }
+
+    suspend fun getSettings(): AppSettings = db.withTransaction {
+        ensureSettings().toAppSettings()
+    }
+
+    fun observeSettings(): Flow<AppSettings> = db.settingsDao().observe().map { entity ->
+        entity?.toAppSettings() ?: AppSettings.DEFAULT
+    }
+
+    suspend fun updateViewSettings(
+        themeMode: ThemeMode? = null,
+        recentLimit: Int? = null,
+        homeSectionOrder: List<HomeSection>? = null,
+    ): AppSettings = db.withTransaction {
+        val current = ensureSettings()
+        val clampedRecent = (recentLimit ?: current.recentLimit).coerceIn(1, 50)
+        val orderCsv = homeSectionOrder?.joinToString(",") { it.name } ?: current.homeSectionOrderCsv
+        val updated = current.copy(
+            themeMode = themeMode?.name ?: current.themeMode,
+            recentLimit = clampedRecent,
+            homeSectionOrderCsv = orderCsv,
+        )
+        db.settingsDao().upsert(updated)
+        updated.toAppSettings()
+    }
+
+    /**
+     * Resets Home view preferences (order, recentLimit, visibility) WITHOUT touching the ledger.
+     */
+    suspend fun resetHomeViewSettings(): AppSettings = db.withTransaction {
+        val current = ensureSettings()
+        val updated = current.copy(
+            recentLimit = AppSettings.DEFAULT_RECENT_LIMIT,
+            homeSectionOrderCsv = AppSettings.DEFAULT_HOME_SECTIONS.joinToString(",") { it.name },
+            hiddenAccountIdsCsv = "",
+        )
+        db.settingsDao().upsert(updated)
+        for (acc in db.accountDao().getAll()) {
+            if (acc.hiddenOnHome) {
+                db.accountDao().update(acc.copy(hiddenOnHome = false))
+            }
+        }
+        updated.toAppSettings()
+    }
+
+    suspend fun findCommandOutcome(generation: Long, commandId: String): CommandOutcome? {
+        val receipt = db.receiptDao().find(generation, commandId) ?: return null
+        return CommandOutcome(
+            resultId = receipt.resultJson,
+            generation = receipt.generation,
+            resultingRevision = receipt.resultingRevision,
+            replayed = true,
+        )
+    }
+
+    /**
+     * Atomically commits a local [DraftEntity] as a ledger operation, records its Receipt,
+     * and deletes the draft inside a single Room transaction (T11).
+     *
+     * Deterministic IDs are derived from [draft.id], so double-taps or retries after
+     * crash-after-commit replay the existing Receipt without duplicating the operation.
+     */
+    suspend fun commitDraft(
+        draft: DraftEntity,
+        expectedGeneration: Long,
+    ): CommandOutcome {
+        val kind = runCatching { OperationKind.valueOf(draft.kind) }
+            .getOrElse { throw LedgerValidationException("Неизвестный тип операции: ${draft.kind}") }
+        val amountMinor = when (val parsed = MoneyParser.parseTyiyn(draft.amountRaw)) {
+            is AmountParseResult.Valid -> parsed.minorUnits
+            is AmountParseResult.Invalid -> throw LedgerValidationException("Некорректная сумма: ${parsed.reason}")
+        }
+        val occurredOn = runCatching { LocalDate.parse(draft.occurredOn) }
+            .getOrElse { throw LedgerValidationException("Некорректная дата: ${draft.occurredOn}") }
+        val accountId = draft.accountId?.takeIf { it.isNotBlank() }
+            ?: throw LedgerValidationException("Выберите счёт")
+
+        val commandId = DraftStore.commandIdFor(draft.id)
+        val operationId = DraftStore.operationIdFor(draft.id)
+        val note = draft.note.trim()
+
+        val feeMinor: Long? = if (kind == OperationKind.TRANSFER && draft.feeRaw.isNotBlank()) {
+            when (val parsedFee = MoneyParser.parseTyiyn(draft.feeRaw)) {
+                is AmountParseResult.Valid -> parsedFee.minorUnits
+                is AmountParseResult.Invalid -> throw LedgerValidationException("Некорректная комиссия: ${parsedFee.reason}")
+            }
+        } else {
+            null
+        }
+
+        val payload = canonicalPayload(
+            "v1", "commitDraft", draft.id, kind.name, amountMinor.toString(),
+            accountId, draft.targetAccountId.orEmpty(), draft.categoryId.orEmpty(),
+            occurredOn.toString(), note, feeMinor?.toString().orEmpty(),
+        )
+
+        return executeCommand(commandId, payload, expectedGeneration, expectedRevision = null) {
+            val acc = requireActiveKgsAccount(accountId)
+            val isManualMbank = acc.kind == AccountKind.MBANK
+            val postingStatus = if (isManualMbank) PostingStatus.PENDING else PostingStatus.POSTED
+            val postedOn = if (isManualMbank) null else occurredOn
+
+            when (kind) {
+                OperationKind.EXPENSE -> {
+                    val signedMinor = CheckedMoneyMath.negateExact(amountMinor)
+                    validateSimpleOperation(
+                        kind = OperationKind.EXPENSE,
+                        signedMinor = signedMinor,
+                        occurredOn = occurredOn,
+                        postedOn = postedOn,
+                        account = acc,
+                        categoryId = draft.categoryId,
+                    )
+                    db.operationDao().insert(
+                        OperationEntity(
+                            id = operationId,
+                            kind = OperationKind.EXPENSE.name,
+                            occurredOn = occurredOn.toString(),
+                            dateSemantics = DateSemantics.OCCURRED.name,
+                            categoryId = draft.categoryId,
+                            note = note,
+                            originalId = null,
+                            version = 1L,
+                            cancelled = false,
+                            cancelledAtEpochMs = null,
+                        ),
+                    )
+                    db.postingDao().insert(
+                        PostingEntity(
+                            id = DraftStore.postingIdFor(draft.id),
+                            operationId = operationId,
+                            accountId = accountId,
+                            signedMinor = signedMinor,
+                            role = PostingRole.MAIN.name,
+                            postedOn = postedOn?.toString(),
+                            status = postingStatus.name,
+                        ),
+                    )
+                    verifyAccountBalanceFitsLong(acc)
+                    invalidateAffectedReconciliations(accountId, minAffectedDate(occurredOn, postedOn), "Добавлен расход $operationId")
+                }
+
+                OperationKind.INCOME -> {
+                    validateSimpleOperation(
+                        kind = OperationKind.INCOME,
+                        signedMinor = amountMinor,
+                        occurredOn = occurredOn,
+                        postedOn = postedOn,
+                        account = acc,
+                        categoryId = draft.categoryId,
+                    )
+                    db.operationDao().insert(
+                        OperationEntity(
+                            id = operationId,
+                            kind = OperationKind.INCOME.name,
+                            occurredOn = occurredOn.toString(),
+                            dateSemantics = DateSemantics.OCCURRED.name,
+                            categoryId = draft.categoryId,
+                            note = note,
+                            originalId = null,
+                            version = 1L,
+                            cancelled = false,
+                            cancelledAtEpochMs = null,
+                        ),
+                    )
+                    db.postingDao().insert(
+                        PostingEntity(
+                            id = DraftStore.postingIdFor(draft.id),
+                            operationId = operationId,
+                            accountId = accountId,
+                            signedMinor = amountMinor,
+                            role = PostingRole.MAIN.name,
+                            postedOn = postedOn?.toString(),
+                            status = postingStatus.name,
+                        ),
+                    )
+                    verifyAccountBalanceFitsLong(acc)
+                    invalidateAffectedReconciliations(accountId, minAffectedDate(occurredOn, postedOn), "Добавлен доход $operationId")
+                }
+
+                OperationKind.TRANSFER -> {
+                    val toAccountId = draft.targetAccountId?.takeIf { it.isNotBlank() }
+                        ?: throw LedgerValidationException("Выберите счёт зачисления")
+                    if (toAccountId == accountId) {
+                        throw LedgerValidationException("Перевод возможен только между разными счетами")
+                    }
+                    val toAcc = requireActiveKgsAccount(toAccountId)
+                    if (occurredOn < acc.openingOn || occurredOn < toAcc.openingOn) {
+                        throw LedgerValidationException("Дата перевода раньше начальной даты одного из счетов")
+                    }
+                    val toManualMbank = toAcc.kind == AccountKind.MBANK
+                    val toStatus = if (toManualMbank) PostingStatus.PENDING else PostingStatus.POSTED
+                    val toPostedOn = if (toManualMbank) null else occurredOn
+
+                    db.operationDao().insert(
+                        OperationEntity(
+                            id = operationId,
+                            kind = OperationKind.TRANSFER.name,
+                            occurredOn = occurredOn.toString(),
+                            dateSemantics = DateSemantics.OCCURRED.name,
+                            categoryId = null,
+                            note = note,
+                            originalId = null,
+                            version = 1L,
+                            cancelled = false,
+                            cancelledAtEpochMs = null,
+                        ),
+                    )
+                    db.postingDao().insertAll(
+                        listOf(
+                            PostingEntity(
+                                id = DraftStore.transferOutPostingIdFor(draft.id),
+                                operationId = operationId,
+                                accountId = accountId,
+                                signedMinor = CheckedMoneyMath.negateExact(amountMinor),
+                                role = PostingRole.TRANSFER_OUT.name,
+                                postedOn = postedOn?.toString(),
+                                status = postingStatus.name,
+                            ),
+                            PostingEntity(
+                                id = DraftStore.transferInPostingIdFor(draft.id),
+                                operationId = operationId,
+                                accountId = toAccountId,
+                                signedMinor = amountMinor,
+                                role = PostingRole.TRANSFER_IN.name,
+                                postedOn = toPostedOn?.toString(),
+                                status = toStatus.name,
+                            ),
+                        ),
+                    )
+                    if (feeMinor != null) {
+                        val feeOpId = DraftStore.feeOperationIdFor(draft.id)
+                        db.operationDao().insert(
+                            OperationEntity(
+                                id = feeOpId,
+                                kind = OperationKind.FEE.name,
+                                occurredOn = occurredOn.toString(),
+                                dateSemantics = DateSemantics.OCCURRED.name,
+                                categoryId = null,
+                                note = if (note.isNotBlank()) "Комиссия: $note" else "Комиссия за перевод",
+                                originalId = operationId,
+                                version = 1L,
+                                cancelled = false,
+                                cancelledAtEpochMs = null,
+                            ),
+                        )
+                        db.postingDao().insert(
+                            PostingEntity(
+                                id = DraftStore.feePostingIdFor(draft.id),
+                                operationId = feeOpId,
+                                accountId = accountId,
+                                signedMinor = CheckedMoneyMath.negateExact(feeMinor),
+                                role = PostingRole.FEE.name,
+                                postedOn = postedOn?.toString(),
+                                status = postingStatus.name,
+                            ),
+                        )
+                    }
+                    verifyAccountBalanceFitsLong(acc)
+                    verifyAccountBalanceFitsLong(toAcc)
+                    invalidateAffectedReconciliations(accountId, minAffectedDate(occurredOn, postedOn), "Добавлен перевод $operationId")
+                    invalidateAffectedReconciliations(toAccountId, minAffectedDate(occurredOn, toPostedOn), "Добавлен перевод $operationId")
+                }
+
+                OperationKind.REFUND, OperationKind.FEE -> {
+                    throw LedgerValidationException("Тип $kind не создаётся через черновик")
+                }
+            }
+
+            // Delete the draft atomically in the same transaction so it can never be double-submitted.
+            db.draftDao().deleteById(draft.id)
+            operationId
+        }
+    }
+
+    suspend fun readLedgerSnapshot(): LedgerSnapshot = db.withTransaction {
+        val dataset = ensureDataset().toDomain()
+        val settings = ensureSettings().toAppSettings()
+        val accounts = db.accountDao().getAll().map { it.toDomain() }
+        val categories = db.categoryDao().getAll().map { it.toDomain() }
+        val operations = db.operationDao().getAll().map { it.toDomain() }
+        val postings = db.postingDao().getAll().map { it.toDomain() }
+        val batches = db.importDao().getAllBatches().map { it.toDomain() }
+        val reconciliations = db.reconciliationDao().getAll().map { it.toDomain() }
+        LedgerSnapshot(
+            dataset = dataset,
+            settings = settings,
+            accounts = accounts,
+            categories = categories,
+            operations = operations,
+            postings = postings,
+            batches = batches,
+            reconciliations = reconciliations,
+        )
+    }
+
+    /**
+     * Observes ledger & settings changes and emits a transactionally consistent [LedgerSnapshot],
+     * avoiding transient desync between operations and postings.
+     */
+    fun observeLedgerSnapshot(): Flow<LedgerSnapshot> = combine(
+        db.datasetDao().observe(),
+        db.settingsDao().observe(),
+        db.accountDao().observeAll(),
+    ) { _, _, _ -> Unit }.map { readLedgerSnapshot() }
+
+    private suspend fun ensureSettings(): SettingsEntity {
+        val existing = db.settingsDao().get()
+        if (existing != null) return existing
+        val created = SettingsEntity(
+            id = 1,
+            settingsVersion = 1,
+            primaryAccountId = null,
+            recentLimit = AppSettings.DEFAULT_RECENT_LIMIT,
+            homeSectionOrderCsv = AppSettings.DEFAULT_HOME_SECTIONS.joinToString(",") { it.name },
+            hiddenAccountIdsCsv = "",
+            themeMode = ThemeMode.DARK.name,
+        )
+        db.settingsDao().upsert(created)
+        return created
+    }
 }
+
+enum class ThemeMode {
+    DARK,
+    LIGHT,
+    SYSTEM,
+}
+
+enum class HomeSection {
+    BALANCE,
+    LAST_STATEMENT,
+    MONTH_SUMMARY,
+    RECENT_OPERATIONS,
+}
+
+data class AppSettings(
+    val settingsVersion: Int = 1,
+    val primaryAccountId: String? = null,
+    val recentLimit: Int = DEFAULT_RECENT_LIMIT,
+    val homeSectionOrder: List<HomeSection> = DEFAULT_HOME_SECTIONS,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+) {
+    companion object {
+        const val DEFAULT_RECENT_LIMIT = 5
+        val DEFAULT_HOME_SECTIONS = listOf(
+            HomeSection.BALANCE,
+            HomeSection.LAST_STATEMENT,
+            HomeSection.MONTH_SUMMARY,
+            HomeSection.RECENT_OPERATIONS,
+        )
+        val DEFAULT = AppSettings()
+    }
+}
+
+private fun SettingsEntity.toAppSettings(): AppSettings {
+    val parsedOrder = homeSectionOrderCsv
+        .split(",")
+        .mapNotNull { token -> runCatching { HomeSection.valueOf(token.trim()) }.getOrNull() }
+        .distinct()
+        .ifEmpty { AppSettings.DEFAULT_HOME_SECTIONS }
+    val completeOrder = parsedOrder + AppSettings.DEFAULT_HOME_SECTIONS.filterNot { it in parsedOrder }
+    val parsedTheme = runCatching { ThemeMode.valueOf(themeMode) }.getOrDefault(ThemeMode.DARK)
+    return AppSettings(
+        settingsVersion = settingsVersion,
+        primaryAccountId = primaryAccountId,
+        recentLimit = recentLimit.coerceIn(1, 50),
+        homeSectionOrder = completeOrder,
+        themeMode = parsedTheme,
+    )
+}
+
+data class LedgerSnapshot(
+    val dataset: DatasetMeta,
+    val settings: AppSettings,
+    val accounts: List<Account>,
+    val categories: List<Category>,
+    val operations: List<Operation>,
+    val postings: List<Posting>,
+    val batches: List<ImportBatch>,
+    val reconciliations: List<Reconciliation>,
+)

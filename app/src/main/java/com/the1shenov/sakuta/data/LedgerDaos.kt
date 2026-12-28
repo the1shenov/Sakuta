@@ -12,6 +12,9 @@ interface DatasetDao {
     @Query("SELECT * FROM datasets WHERE id = 1")
     suspend fun get(): DatasetEntity?
 
+    @Query("SELECT * FROM datasets WHERE id = 1")
+    fun observe(): Flow<DatasetEntity?>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(entity: DatasetEntity)
 
@@ -138,6 +141,9 @@ interface ImportDao {
     @Query("SELECT * FROM import_batches WHERE account_id = :accountId ORDER BY period_end DESC, imported_at_epoch_ms DESC")
     suspend fun getBatchesByAccount(accountId: String): List<ImportBatchEntity>
 
+    @Query("SELECT * FROM import_batches ORDER BY period_end DESC, imported_at_epoch_ms DESC")
+    suspend fun getAllBatches(): List<ImportBatchEntity>
+
     @Query("SELECT * FROM import_rows WHERE batch_id = :batchId ORDER BY section_index ASC, row_number ASC")
     suspend fun getRowsByBatch(batchId: String): List<ImportRowEntity>
 
@@ -180,6 +186,9 @@ interface ReconciliationDao {
     @Query("SELECT * FROM reconciliations WHERE account_id = :accountId ORDER BY period_end DESC, checked_at_epoch_ms DESC")
     fun observeByAccount(accountId: String): Flow<List<ReconciliationEntity>>
 
+    @Query("SELECT * FROM reconciliations ORDER BY period_end DESC, checked_at_epoch_ms DESC")
+    suspend fun getAll(): List<ReconciliationEntity>
+
     @Query(
         """
         UPDATE reconciliations
@@ -210,8 +219,17 @@ interface DraftDao {
     @Query("SELECT * FROM drafts WHERE id = :id")
     suspend fun getById(id: String): DraftEntity?
 
+    @Query("SELECT * FROM drafts WHERE id = :id")
+    fun observeById(id: String): Flow<DraftEntity?>
+
+    @Query("SELECT * FROM drafts ORDER BY updated_at_epoch_ms DESC LIMIT 1")
+    suspend fun getLatest(): DraftEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DraftEntity)
+
+    @Update
+    suspend fun updateExisting(entity: DraftEntity): Int
 
     @Query("DELETE FROM drafts WHERE id = :id")
     suspend fun deleteById(id: String)
