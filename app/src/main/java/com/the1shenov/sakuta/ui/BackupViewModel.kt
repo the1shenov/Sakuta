@@ -93,7 +93,7 @@ class BackupViewModel(
     private val openOutputStream: (Uri) -> OutputStream?,
     private val openInputStream: (Uri) -> InputStream?,
     private val resolveDisplayName: (Uri) -> String?,
-    private val deleteDocument: (Uri) -> Unit = {},
+    private val deleteDocument: (Uri) -> Boolean = { false },
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(BackupUiState())
@@ -240,26 +240,30 @@ class BackupViewModel(
                     )
                 }
             } catch (_: CancellationException) {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    runCatching { deleteDocument(destinationUri) }
+                val deleted = withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }.getOrDefault(false)
                 }
+                val msg = formatExportCancelledMessage(
+                    deletedIncompleteFile = deleted,
+                    isSafetyBackup = false,
+                )
                 _state.update {
                     it.copy(
                         activeOperation = null,
                         progress = null,
-                        statusMessage = "Создание резервной копии отменено.",
-                        errorMessage = null,
+                        statusMessage = if (deleted) msg else null,
+                        errorMessage = if (deleted) null else msg,
                     )
                 }
             } catch (t: Throwable) {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    runCatching { deleteDocument(destinationUri) }
+                val deleted = withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }.getOrDefault(false)
                 }
                 _state.update {
                     it.copy(
                         activeOperation = null,
                         progress = null,
-                        errorMessage = mapError(t),
+                        errorMessage = formatExportErrorMessage(mapError(t), deleted),
                         statusMessage = null,
                     )
                 }
@@ -304,26 +308,30 @@ class BackupViewModel(
                     )
                 }
             } catch (_: CancellationException) {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    runCatching { deleteDocument(destinationUri) }
+                val deleted = withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }.getOrDefault(false)
                 }
+                val msg = formatExportCancelledMessage(
+                    deletedIncompleteFile = deleted,
+                    isSafetyBackup = true,
+                )
                 _state.update {
                     it.copy(
                         activeOperation = null,
                         progress = null,
-                        statusMessage = "Сохранение страховочной копии отменено.",
-                        errorMessage = null,
+                        statusMessage = if (deleted) msg else null,
+                        errorMessage = if (deleted) null else msg,
                     )
                 }
             } catch (t: Throwable) {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    runCatching { deleteDocument(destinationUri) }
+                val deleted = withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { deleteDocument(destinationUri) }.getOrDefault(false)
                 }
                 _state.update {
                     it.copy(
                         activeOperation = null,
                         progress = null,
-                        errorMessage = mapError(t),
+                        errorMessage = formatExportErrorMessage(mapError(t), deleted),
                         statusMessage = null,
                     )
                 }
@@ -703,6 +711,39 @@ class BackupViewModel(
     companion object {
         const val MIN_PASSWORD_LENGTH = 8
 
+        private const val INCOMPLETE_FILE_DELETED_SUFFIX = "Незавершённый файл удалён."
+        private const val INCOMPLETE_FILE_MANUAL_DELETE_WARNING =
+            "Android не позволил удалить незавершённый файл. Удалите его вручную, чтобы не спутать с рабочей копией."
+
+        fun formatExportCancelledMessage(
+            deletedIncompleteFile: Boolean,
+            isSafetyBackup: Boolean = false,
+        ): String {
+            val prefix = if (isSafetyBackup) {
+                "Сохранение страховочной копии отменено."
+            } else {
+                "Создание резервной копии отменено."
+            }
+            val suffix = if (deletedIncompleteFile) {
+                INCOMPLETE_FILE_DELETED_SUFFIX
+            } else {
+                INCOMPLETE_FILE_MANUAL_DELETE_WARNING
+            }
+            return "$prefix $suffix"
+        }
+
+        fun formatExportErrorMessage(
+            baseError: String,
+            deletedIncompleteFile: Boolean,
+        ): String {
+            val suffix = if (deletedIncompleteFile) {
+                INCOMPLETE_FILE_DELETED_SUFFIX
+            } else {
+                INCOMPLETE_FILE_MANUAL_DELETE_WARNING
+            }
+            return "$baseError $suffix"
+        }
+
         fun factory(
             backupService: FullLedgerBackupService,
             contentResolver: ContentResolver,
@@ -716,6 +757,7 @@ class BackupViewModel(
                     resolveDisplayName = { uri -> queryDisplayName(contentResolver, uri) },
                     deleteDocument = { uri ->
                         runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                            .getOrDefault(false)
                     },
                 ) as T
             }

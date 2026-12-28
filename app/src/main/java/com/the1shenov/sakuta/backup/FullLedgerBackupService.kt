@@ -147,9 +147,8 @@ class FullLedgerBackupService(
     fun defaultBackupFileName(epochMs: Long = clockEpochMs()): String =
         Companion.defaultBackupFileName(epochMs)
 
-    fun cleanupOrphanedTempFiles() {
+    fun cleanupOrphanedTempFiles(): Boolean =
         Companion.cleanupOrphanedTempFiles(cacheDir)
-    }
 
     fun getLatestSafetyBackup(): SafetyBackupInfo? {
         val sktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
@@ -227,56 +226,58 @@ class FullLedgerBackupService(
         isCancelled: () -> Boolean = { false },
     ): BackupExportResult = withContext(Dispatchers.IO) {
         validateExportInputs(password, limits)
-        val checkCancel = cancelChecker(isCancelled)
-        checkCancel()
-
-        onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
-        val snapshot = readSnapshotInSingleTransaction()
-        checkCancel()
-
-        ensureDirExists(cacheDir)
-        val destParent = destinationFile.parentFile ?: File(".")
-        ensureDirExists(destParent)
-
-        val plainTemp = File.createTempFile("sakuta-export-plain-", ".tmp", cacheDir)
-        val encTemp = File.createTempFile("sakuta-export-enc-", ".tmp", destParent)
-        try {
-            val plaintextBytes = serializeSnapshotToTempFile(
-                snapshot = snapshot,
-                tempFile = plainTemp,
-                limits = limits,
-                onProgress = onProgress,
-                checkCancel = checkCancel,
-            )
-
-            checkFreeSpace(destParent, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
-
-            val encryptedBytes = encryptTempFileToFile(
-                plainTemp = plainTemp,
-                plaintextBytes = plaintextBytes,
-                encTemp = encTemp,
-                password = password,
-                limits = limits,
-                onProgress = onProgress,
-                checkCancel = checkCancel,
-            )
-
+        withActiveTempOp {
+            val checkCancel = cancelChecker(isCancelled)
             checkCancel()
-            moveAtomicallyOrReplace(encTemp, destinationFile)
-            onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
 
-            BackupExportResult(
-                exportedAtEpochMs = snapshot.exportedAtEpochMs,
-                plaintextBytes = plaintextBytes,
-                encryptedBytes = encryptedBytes,
-                counts = snapshot.counts,
-                totals = snapshot.totals,
-            )
-        } catch (t: Throwable) {
-            encTemp.delete()
-            throw t
-        } finally {
-            plainTemp.delete()
+            onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
+            val snapshot = readSnapshotInSingleTransaction()
+            checkCancel()
+
+            ensureDirExists(cacheDir)
+            val destParent = destinationFile.parentFile ?: File(".")
+            ensureDirExists(destParent)
+
+            val plainTemp = File.createTempFile("sakuta-export-plain-", ".tmp", cacheDir)
+            val encTemp = File.createTempFile("sakuta-export-enc-", ".tmp", destParent)
+            try {
+                val plaintextBytes = serializeSnapshotToTempFile(
+                    snapshot = snapshot,
+                    tempFile = plainTemp,
+                    limits = limits,
+                    onProgress = onProgress,
+                    checkCancel = checkCancel,
+                )
+
+                checkFreeSpace(destParent, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
+
+                val encryptedBytes = encryptTempFileToFile(
+                    plainTemp = plainTemp,
+                    plaintextBytes = plaintextBytes,
+                    encTemp = encTemp,
+                    password = password,
+                    limits = limits,
+                    onProgress = onProgress,
+                    checkCancel = checkCancel,
+                )
+
+                checkCancel()
+                moveAtomicallyOrReplace(encTemp, destinationFile)
+                onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
+
+                BackupExportResult(
+                    exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                    plaintextBytes = plaintextBytes,
+                    encryptedBytes = encryptedBytes,
+                    counts = snapshot.counts,
+                    totals = snapshot.totals,
+                )
+            } catch (t: Throwable) {
+                encTemp.delete()
+                throw t
+            } finally {
+                plainTemp.delete()
+            }
         }
     }
 
@@ -288,61 +289,63 @@ class FullLedgerBackupService(
         isCancelled: () -> Boolean = { false },
     ): BackupExportResult = withContext(Dispatchers.IO) {
         validateExportInputs(password, limits)
-        val checkCancel = cancelChecker(isCancelled)
-        checkCancel()
-
-        onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
-        val snapshot = readSnapshotInSingleTransaction()
-        checkCancel()
-
-        ensureDirExists(cacheDir)
-        val plainTemp = File.createTempFile("sakuta-export-plain-", ".tmp", cacheDir)
-        val encTemp = File.createTempFile("sakuta-export-enc-", ".tmp", cacheDir)
-        try {
-            val plaintextBytes = serializeSnapshotToTempFile(
-                snapshot = snapshot,
-                tempFile = plainTemp,
-                limits = limits,
-                onProgress = onProgress,
-                checkCancel = checkCancel,
-            )
-
-            checkFreeSpace(cacheDir, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
-
-            val encryptedBytes = encryptTempFileToFile(
-                plainTemp = plainTemp,
-                plaintextBytes = plaintextBytes,
-                encTemp = encTemp,
-                password = password,
-                limits = limits,
-                onProgress = onProgress,
-                checkCancel = checkCancel,
-            )
-
-            // Only stream to destination SAF OutputStream after the full encrypted .sktb is built.
+        withActiveTempOp {
+            val checkCancel = cancelChecker(isCancelled)
             checkCancel()
-            encTemp.inputStream().buffered(64 * 1024).use { input ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    checkCancel()
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    outputStream.write(buf, 0, n)
-                }
-                outputStream.flush()
-            }
 
-            onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
-            BackupExportResult(
-                exportedAtEpochMs = snapshot.exportedAtEpochMs,
-                plaintextBytes = plaintextBytes,
-                encryptedBytes = encryptedBytes,
-                counts = snapshot.counts,
-                totals = snapshot.totals,
-            )
-        } finally {
-            plainTemp.delete()
-            encTemp.delete()
+            onProgress(BackupProgress(BackupProgressPhase.READING_DATABASE))
+            val snapshot = readSnapshotInSingleTransaction()
+            checkCancel()
+
+            ensureDirExists(cacheDir)
+            val plainTemp = File.createTempFile("sakuta-export-plain-", ".tmp", cacheDir)
+            val encTemp = File.createTempFile("sakuta-export-enc-", ".tmp", cacheDir)
+            try {
+                val plaintextBytes = serializeSnapshotToTempFile(
+                    snapshot = snapshot,
+                    tempFile = plainTemp,
+                    limits = limits,
+                    onProgress = onProgress,
+                    checkCancel = checkCancel,
+                )
+
+                checkFreeSpace(cacheDir, plaintextBytes + BackupContainer.HEADER_BYTES + limits.freeSpaceSafetyMarginBytes)
+
+                val encryptedBytes = encryptTempFileToFile(
+                    plainTemp = plainTemp,
+                    plaintextBytes = plaintextBytes,
+                    encTemp = encTemp,
+                    password = password,
+                    limits = limits,
+                    onProgress = onProgress,
+                    checkCancel = checkCancel,
+                )
+
+                // Only stream to destination SAF OutputStream after the full encrypted .sktb is built.
+                checkCancel()
+                encTemp.inputStream().buffered(64 * 1024).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancel()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        outputStream.write(buf, 0, n)
+                    }
+                    outputStream.flush()
+                }
+
+                onProgress(BackupProgress(BackupProgressPhase.COMPLETED, encryptedBytes, encryptedBytes))
+                BackupExportResult(
+                    exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                    plaintextBytes = plaintextBytes,
+                    encryptedBytes = encryptedBytes,
+                    counts = snapshot.counts,
+                    totals = snapshot.totals,
+                )
+            } finally {
+                plainTemp.delete()
+                encTemp.delete()
+            }
         }
     }
 
@@ -390,64 +393,66 @@ class FullLedgerBackupService(
         if (password.isEmpty()) {
             throw BackupException(BackupErrorCode.EMPTY_PASSWORD, "Пароль не может быть пустым")
         }
-        val checkCancel = cancelChecker(isCancelled)
-        checkCancel()
+        return withActiveTempOp {
+            val checkCancel = cancelChecker(isCancelled)
+            checkCancel()
 
-        ensureDirExists(cacheDir)
-        val decryptedTemp = File.createTempFile("sakuta-restore-dec-", ".tmp", cacheDir)
-        try {
-            onProgress(BackupProgress(BackupProgressPhase.DECRYPTING))
-            val decryptedBytes = decryptedTemp.outputStream().buffered(64 * 1024).use { rawOut ->
-                val trackedOut = ProgressCancelOutputStream(
-                    delegate = rawOut,
-                    maxBytes = limits.maxPayloadBytes,
-                    checkCancel = checkCancel,
-                    onBytes = { processed ->
-                        onProgress(BackupProgress(BackupProgressPhase.DECRYPTING, processed, 0L))
-                    },
+            ensureDirExists(cacheDir)
+            val decryptedTemp = File.createTempFile("sakuta-restore-dec-", ".tmp", cacheDir)
+            try {
+                onProgress(BackupProgress(BackupProgressPhase.DECRYPTING))
+                val decryptedBytes = decryptedTemp.outputStream().buffered(64 * 1024).use { rawOut ->
+                    val trackedOut = ProgressCancelOutputStream(
+                        delegate = rawOut,
+                        maxBytes = limits.maxPayloadBytes,
+                        checkCancel = checkCancel,
+                        onBytes = { processed ->
+                            onProgress(BackupProgress(BackupProgressPhase.DECRYPTING, processed, 0L))
+                        },
+                    )
+                    val cancelIn = CancelCheckingInputStream(inputStream, checkCancel)
+                    BackupContainer.decrypt(
+                        input = cancelIn,
+                        output = trackedOut,
+                        password = password,
+                        limits = limits,
+                        targetDirectoryForSpaceCheck = cacheDir,
+                        freeSpaceProvider = freeSpaceProvider,
+                    )
+                }
+
+                checkCancel()
+                onProgress(BackupProgress(BackupProgressPhase.PARSING, 0L, decryptedBytes))
+                val snapshot = decryptedTemp.inputStream().buffered(64 * 1024).use { plainIn ->
+                    FullLedgerSnapshotCodec.decodeAndValidate(
+                        input = plainIn,
+                        checkCancelled = checkCancel,
+                    )
+                }
+
+                checkCancel()
+                onProgress(BackupProgress(BackupProgressPhase.VERIFYING_TEMP_DB))
+                verifySnapshotInTemporaryRoomDb(snapshot, limits, checkCancel)
+
+                checkCancel()
+                val (currentDataset, currentSnapshot) = readLiveStateForPreview()
+                val diff = computeDiff(currentSnapshot, snapshot)
+
+                onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+                RestorePreview(
+                    exportedAtEpochMs = snapshot.exportedAtEpochMs,
+                    currency = snapshot.currency,
+                    snapshotFormatVersion = snapshot.snapshotFormatVersion,
+                    capturedGeneration = currentDataset.generation,
+                    capturedRevision = currentDataset.revision,
+                    backupCounts = snapshot.counts,
+                    backupTotals = snapshot.totals,
+                    diff = diff,
+                    snapshot = snapshot,
                 )
-                val cancelIn = CancelCheckingInputStream(inputStream, checkCancel)
-                BackupContainer.decrypt(
-                    input = cancelIn,
-                    output = trackedOut,
-                    password = password,
-                    limits = limits,
-                    targetDirectoryForSpaceCheck = cacheDir,
-                    freeSpaceProvider = freeSpaceProvider,
-                )
+            } finally {
+                decryptedTemp.delete()
             }
-
-            checkCancel()
-            onProgress(BackupProgress(BackupProgressPhase.PARSING, 0L, decryptedBytes))
-            val snapshot = decryptedTemp.inputStream().buffered(64 * 1024).use { plainIn ->
-                FullLedgerSnapshotCodec.decodeAndValidate(
-                    input = plainIn,
-                    checkCancelled = checkCancel,
-                )
-            }
-
-            checkCancel()
-            onProgress(BackupProgress(BackupProgressPhase.VERIFYING_TEMP_DB))
-            verifySnapshotInTemporaryRoomDb(snapshot, limits, checkCancel)
-
-            checkCancel()
-            val (currentDataset, currentSnapshot) = readLiveStateForPreview()
-            val diff = computeDiff(currentSnapshot, snapshot)
-
-            onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
-            return RestorePreview(
-                exportedAtEpochMs = snapshot.exportedAtEpochMs,
-                currency = snapshot.currency,
-                snapshotFormatVersion = snapshot.snapshotFormatVersion,
-                capturedGeneration = currentDataset.generation,
-                capturedRevision = currentDataset.revision,
-                backupCounts = snapshot.counts,
-                backupTotals = snapshot.totals,
-                diff = diff,
-                snapshot = snapshot,
-            )
-        } finally {
-            decryptedTemp.delete()
         }
     }
 
@@ -457,94 +462,130 @@ class FullLedgerBackupService(
         limits: BackupLimits = BackupLimits(),
         onProgress: (BackupProgress) -> Unit = {},
         isCancelled: () -> Boolean = { false },
-    ): RestoreResult = withContext(Dispatchers.IO) {
+    ): RestoreResult {
         if (safetyBackupPassword.isEmpty()) {
             throw SafetyBackupFailedException("Пароль страховочной копии не может быть пустым")
         }
-        val checkCancel = cancelChecker(isCancelled)
-        checkCancel()
 
-        // Pre-flight generation & revision check before creating the persistent safety backup.
-        val (preDataset, currentLiveSnapshot) = readLiveStateForPreview()
-        ensurePreviewMatchesLive(preview, preDataset)
-        checkCancel()
+        // Block 1 (cancellable): pre-flight checks + create & verify pending-safety-* WITHOUT
+        // touching existing latest-safety-backup.sktb.
+        var stagedSafety: PendingSafetyBackup? = null
+        val pendingSafety: PendingSafetyBackup = try {
+            withContext(Dispatchers.IO) {
+                withActiveTempOp {
+                    val checkCancel = cancelChecker(isCancelled)
+                    checkCancel()
 
-        // Mandatory persistent safety backup of current live data BEFORE mutating live DB.
-        onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
-        val safetyInfo = createVerifyAndPersistSafetyBackup(
-            liveSnapshot = currentLiveSnapshot,
-            safetyBackupPassword = safetyBackupPassword,
-            limits = limits,
-            checkCancel = checkCancel,
-        )
+                    val (preDataset, currentLiveSnapshot) = readLiveStateForPreview()
+                    ensurePreviewMatchesLive(preview, preDataset)
+                    checkCancel()
 
-        // Last cancellation point BEFORE entering the non-cancellable atomic DB replacement.
-        checkCancel()
-        onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
-
-        val result = withContext(NonCancellable) {
-            db.withTransaction {
-                val existingDataset = db.datasetDao().get()
-                val liveDataset = existingDataset ?: DatasetEntity(
-                    id = 1,
-                    generation = 1L,
-                    revision = 0L,
-                    updatedAtEpochMs = clockEpochMs(),
-                ).also { db.datasetDao().insert(it) }
-
-                // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
-                ensurePreviewMatchesLive(preview, liveDataset)
-
-                // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
-                db.importDao().deleteAllAllocations()
-                db.reconciliationDao().deleteAll()
-                db.importDao().deleteAllRows()
-                db.importDao().deleteAllBatches()
-                db.postingDao().deleteAll()
-                db.operationDao().clearOriginalLinks()
-                db.operationDao().deleteAll()
-                db.categoryDao().deleteAll()
-                db.accountDao().deleteAll()
-                db.settingsDao().deleteAll()
-                db.draftDao().deleteAll()
-                db.receiptDao().deleteAll()
-
-                // 2. Insert all validated working tables in FK-safe order.
-                val snap = preview.snapshot
-                if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
-                if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
-                if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
-                if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
-                if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
-                if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
-                if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
-                if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
-                if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
-
-                // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
-                val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
-                val now = clockEpochMs()
-                db.datasetDao().update(
-                    liveDataset.copy(
-                        generation = nextGeneration,
-                        revision = 1L,
-                        updatedAtEpochMs = now,
-                    ),
-                )
-
-                RestoreResult(
-                    newGeneration = nextGeneration,
-                    newRevision = 1L,
-                    restoredAtEpochMs = now,
-                    counts = snap.counts,
-                    totals = snap.totals,
-                    safetyBackup = safetyInfo,
-                )
+                    onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
+                    val staged = createVerifyAndStagePendingSafetyBackup(
+                        liveSnapshot = currentLiveSnapshot,
+                        safetyBackupPassword = safetyBackupPassword,
+                        limits = limits,
+                        checkCancel = checkCancel,
+                    )
+                    stagedSafety = staged
+                    checkCancel()
+                    staged
+                }
             }
+        } catch (t: Throwable) {
+            stagedSafety?.deleteQuietly()
+            throw t
         }
 
-        onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
-        result
+        // Block 2 (non-cancellable, NO outer cancellable withContext): atomic DB replacement +
+        // promote pending-safety-* -> latest-safety-backup.* ONLY after commit succeeds.
+        return withContext(Dispatchers.IO + NonCancellable) {
+            withActiveTempOp {
+                onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
+
+                val committed = try {
+                    db.withTransaction {
+                        val existingDataset = db.datasetDao().get()
+                        val liveDataset = existingDataset ?: DatasetEntity(
+                            id = 1,
+                            generation = 1L,
+                            revision = 0L,
+                            updatedAtEpochMs = clockEpochMs(),
+                        ).also { db.datasetDao().insert(it) }
+
+                        // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
+                        ensurePreviewMatchesLive(preview, liveDataset)
+
+                        // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
+                        db.importDao().deleteAllAllocations()
+                        db.reconciliationDao().deleteAll()
+                        db.importDao().deleteAllRows()
+                        db.importDao().deleteAllBatches()
+                        db.postingDao().deleteAll()
+                        db.operationDao().clearOriginalLinks()
+                        db.operationDao().deleteAll()
+                        db.categoryDao().deleteAll()
+                        db.accountDao().deleteAll()
+                        db.settingsDao().deleteAll()
+                        db.draftDao().deleteAll()
+                        db.receiptDao().deleteAll()
+
+                        // 2. Insert all validated working tables in FK-safe order.
+                        val snap = preview.snapshot
+                        if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
+                        if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
+                        if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
+                        if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
+                        if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
+                        if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
+                        if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
+                        if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
+                        if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
+
+                        // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
+                        val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
+                        val now = clockEpochMs()
+                        db.datasetDao().update(
+                            liveDataset.copy(
+                                generation = nextGeneration,
+                                revision = 1L,
+                                updatedAtEpochMs = now,
+                            ),
+                        )
+
+                        RestoreResult(
+                            newGeneration = nextGeneration,
+                            newRevision = 1L,
+                            restoredAtEpochMs = now,
+                            counts = snap.counts,
+                            totals = snap.totals,
+                        )
+                    }
+                } catch (t: Throwable) {
+                    // Transaction failed/rolled back: delete ONLY pending-safety-*, preserving latest-safety-backup!
+                    pendingSafety.deleteQuietly()
+                    throw t
+                }
+
+                // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
+                val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+                val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+                val promotedInfo = runCatching {
+                    moveAtomicallyOrReplace(pendingSafety.sktbFile, finalSktbFile)
+                    moveAtomicallyOrReplace(pendingSafety.metaFile, finalMetaFile)
+                    SafetyBackupInfo(
+                        file = finalSktbFile,
+                        createdAtEpochMs = pendingSafety.createdAtEpochMs,
+                        counts = pendingSafety.counts,
+                        totals = pendingSafety.totals,
+                    )
+                }.getOrNull()
+
+                val finalResult = committed.copy(safetyBackup = promotedInfo)
+                onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+                finalResult
+            }
+        }
     }
 
     // ---- Internal helpers ----
@@ -786,12 +827,25 @@ class FullLedgerBackupService(
         }
     }
 
-    private fun createVerifyAndPersistSafetyBackup(
+    private data class PendingSafetyBackup(
+        val sktbFile: File,
+        val metaFile: File,
+        val createdAtEpochMs: Long,
+        val counts: SnapshotCounts,
+        val totals: SnapshotTotals,
+    ) {
+        fun deleteQuietly() {
+            runCatching { if (sktbFile.exists()) sktbFile.delete() }
+            runCatching { if (metaFile.exists()) metaFile.delete() }
+        }
+    }
+
+    private fun createVerifyAndStagePendingSafetyBackup(
         liveSnapshot: FullLedgerSnapshot,
         safetyBackupPassword: CharArray,
         limits: BackupLimits,
         checkCancel: () -> Unit,
-    ): SafetyBackupInfo {
+    ): PendingSafetyBackup {
         ensureDirExists(cacheDir)
         ensureDirExists(safetyBackupDir)
         val passwordCopy = safetyBackupPassword.copyOf()
@@ -799,8 +853,10 @@ class FullLedgerBackupService(
         val snapshotToSave = liveSnapshot.copy(exportedAtEpochMs = createdAtEpochMs)
 
         val plainTemp = File.createTempFile("sakuta-safety-staging-plain-", ".tmp", cacheDir)
-        val stagingEncFile = File.createTempFile("sakuta-safety-staging-", ".sktb", cacheDir)
-        val stagingMetaFile = File.createTempFile("sakuta-safety-staging-", ".meta.json", cacheDir)
+        val token = "${createdAtEpochMs}-${UUID.randomUUID()}"
+        val pendingSktbFile = File(safetyBackupDir, "pending-safety-$token.sktb")
+        val pendingMetaFile = File(safetyBackupDir, "pending-safety-$token.meta.json")
+        var succeeded = false
         try {
             limits.validateForEncrypt()
             val plaintextBytes = serializeSnapshotToTempFile(
@@ -817,16 +873,16 @@ class FullLedgerBackupService(
             encryptTempFileToFile(
                 plainTemp = plainTemp,
                 plaintextBytes = plaintextBytes,
-                encTemp = stagingEncFile,
+                encTemp = pendingSktbFile,
                 password = passwordCopy,
                 limits = limits,
                 onProgress = {},
                 checkCancel = checkCancel,
             )
 
-            // Verify header + PBKDF2 + every AES-256-GCM chunk tag + EOF BEFORE moving into place.
+            // Verify header + PBKDF2 + every AES-256-GCM chunk tag + EOF BEFORE allowing commit.
             checkCancel()
-            val verifiedPlainBytes = stagingEncFile.inputStream().buffered(64 * 1024).use { input ->
+            val verifiedPlainBytes = pendingSktbFile.inputStream().buffered(64 * 1024).use { input ->
                 BackupContainer.decrypt(
                     input = CancelCheckingInputStream(input, checkCancel),
                     output = NullOutputStream,
@@ -839,7 +895,7 @@ class FullLedgerBackupService(
                 throw SafetyBackupFailedException("Проверка страховочной копии не подтвердила размер данных")
             }
 
-            // Write metadata JSON (no password, no operation details) to staging file.
+            // Write metadata JSON (no password, no operation details) to pending meta file.
             val metaJson = JSONObject().apply {
                 put("createdAtEpochMs", createdAtEpochMs)
                 put(
@@ -866,16 +922,13 @@ class FullLedgerBackupService(
                     },
                 )
             }.toString()
-            stagingMetaFile.writeText(metaJson, StandardCharsets.UTF_8)
+            pendingMetaFile.writeText(metaJson, StandardCharsets.UTF_8)
 
             checkCancel()
-            val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-            val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
-            moveAtomicallyOrReplace(stagingEncFile, finalSktbFile)
-            moveAtomicallyOrReplace(stagingMetaFile, finalMetaFile)
-
-            return SafetyBackupInfo(
-                file = finalSktbFile,
+            succeeded = true
+            return PendingSafetyBackup(
+                sktbFile = pendingSktbFile,
+                metaFile = pendingMetaFile,
                 createdAtEpochMs = createdAtEpochMs,
                 counts = snapshotToSave.counts,
                 totals = snapshotToSave.totals,
@@ -893,8 +946,10 @@ class FullLedgerBackupService(
             throw SafetyBackupFailedException("Не удалось создать или проверить страховочную копию: ${t.message}", t)
         } finally {
             plainTemp.delete()
-            if (stagingEncFile.exists()) stagingEncFile.delete()
-            if (stagingMetaFile.exists()) stagingMetaFile.delete()
+            if (!succeeded) {
+                runCatching { if (pendingSktbFile.exists()) pendingSktbFile.delete() }
+                runCatching { if (pendingMetaFile.exists()) pendingMetaFile.delete() }
+            }
             Arrays.fill(passwordCopy, '\u0000')
         }
     }
@@ -1125,6 +1180,22 @@ class FullLedgerBackupService(
             "sakuta-safety-staging-",
         )
 
+        private val tempOpsLock = Any()
+        private var activeTempOps: Int = 0
+
+        private inline fun <T> withActiveTempOp(block: () -> T): T {
+            synchronized(tempOpsLock) {
+                activeTempOps += 1
+            }
+            return try {
+                block()
+            } finally {
+                synchronized(tempOpsLock) {
+                    activeTempOps = (activeTempOps - 1).coerceAtLeast(0)
+                }
+            }
+        }
+
         private val FILE_NAME_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmm", Locale.US)
 
@@ -1133,13 +1204,19 @@ class FullLedgerBackupService(
             return "sakuta-backup-${FILE_NAME_FORMATTER.format(zdt)}.sktb"
         }
 
-        fun cleanupOrphanedTempFiles(cacheDir: File) {
-            val files = runCatching { cacheDir.listFiles() }.getOrNull() ?: return
-            for (file in files) {
-                val name = file.name
-                if (ORPHANED_TEMP_PREFIXES.any { prefix -> name.startsWith(prefix) }) {
-                    runCatching { file.delete() }
+        fun cleanupOrphanedTempFiles(cacheDir: File): Boolean {
+            return synchronized(tempOpsLock) {
+                if (activeTempOps > 0) {
+                    return@synchronized false
                 }
+                val files = runCatching { cacheDir.listFiles() }.getOrNull() ?: return@synchronized true
+                for (file in files) {
+                    val name = file.name
+                    if (ORPHANED_TEMP_PREFIXES.any { prefix -> name.startsWith(prefix) }) {
+                        runCatching { file.delete() }
+                    }
+                }
+                true
             }
         }
     }

@@ -25,13 +25,16 @@ import com.the1shenov.sakuta.domain.LedgerCalculator
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.domain.ReconciliationStatus
 import com.the1shenov.sakuta.domain.StaleRevisionException
+import com.the1shenov.sakuta.ui.BackupViewModel
 import com.the1shenov.sakuta.ui.EditorConflict
 import com.the1shenov.sakuta.ui.OperationEditorViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -1288,12 +1291,180 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun p1FailedRollbackPreservesPreviousLatestSafetyBackupAndDeletesPending() = runTest {
+        val novDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-p1-rb-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-p1-rb-safety-")
+        val novBackupFile = File(cacheDir, "november.sktb")
+        val password = "P1-Rollback-Fail-Pass!".toCharArray()
+
+        try {
+            // Prepare November backup.
+            populateRichLedger(novDb)
+            FullLedgerBackupService(appContext(), novDb, cacheDir, safetyDir)
+                .exportToFile(novBackupFile, password, limits = fastLimits)
+
+            // Live DB starts with December data.
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "dec_acc",
+                Account("dec_acc", "Декабрь", AccountKind.MBANK, openingMinor = 900_000L, openingOn = LocalDate.of(2026, 12, 1), isPrimary = true),
+            )
+            liveRepo.recordExpense(
+                commandId = "dec_op",
+                operationId = "dec_op",
+                accountId = "dec_acc",
+                amountMinor = 50_000L,
+                occurredOn = LocalDate.of(2026, 12, 5),
+                note = "Декабрьская покупка",
+            )
+            val decState = captureFullState(liveDb)
+
+            // Restore November -> December becomes latest-safety-backup.
+            val service = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val novPreview = service.prepareRestorePreview(novBackupFile, password, limits = fastLimits)
+            service.confirmRestore(novPreview, safetyBackupPassword = password, limits = fastLimits)
+
+            val decSafety = service.getLatestSafetyBackup()!!
+            assertEquals(850_000L, decSafety.totals.activeAccountsBalanceMinor)
+            val decSafetyBytesBefore = decSafety.file.readBytes()
+
+            // Start rollback to December, but mutate live DB right when APPLYING_RESTORE starts
+            // (AFTER pending-safety-* was created & verified, BEFORE Room transaction commits).
+            val rollbackPreview = service.prepareRestorePreview(decSafety.file, password, limits = fastLimits)
+            var mutatedDuringApply = false
+            try {
+                service.confirmRestore(
+                    preview = rollbackPreview,
+                    safetyBackupPassword = password,
+                    limits = fastLimits,
+                    onProgress = { progress ->
+                        if (progress.phase == BackupProgressPhase.APPLYING_RESTORE && !mutatedDuringApply) {
+                            mutatedDuringApply = true
+                            liveDb.openHelper.writableDatabase.execSQL(
+                                "UPDATE datasets SET revision = revision + 1 WHERE id = 1",
+                            )
+                        }
+                    },
+                )
+                fail("Expected StaleRevisionException when live DB mutated before commit")
+            } catch (_: StaleRevisionException) {
+                // expected
+            }
+            assertTrue(mutatedDuringApply)
+
+            // Previous latest-safety-backup (December) MUST remain completely intact, and pending-safety-* deleted!
+            val safetyAfterFailure = service.getLatestSafetyBackup()!!
+            assertEquals(850_000L, safetyAfterFailure.totals.activeAccountsBalanceMinor)
+            assertTrue(decSafetyBytesBefore.contentEquals(safetyAfterFailure.file.readBytes()))
+            val pendingFiles = safetyDir.listFiles()?.filter { it.name.startsWith("pending-safety-") }.orEmpty()
+            assertTrue("All pending-safety-* files must be deleted on failure: $pendingFiles", pendingFiles.isEmpty())
+
+            // And a fresh rollback using the preserved December safety backup STILL succeeds!
+            val freshRollbackPreview = service.prepareRestorePreview(safetyAfterFailure.file, password, limits = fastLimits)
+            service.confirmRestore(freshRollbackPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(decState, captureFullState(liveDb))
+        } finally {
+            novDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2RealJobCancelDuringApplyingRestoreStillCompletesAndReturnsRestoreResult() = runBlocking {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-p2-job-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-p2-job-safety-")
+        val backupFile = File(cacheDir, "p2-job.sktb")
+        val password = "P2-JobCancel-Password!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            val srcState = captureFullState(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            val liveService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val preview = liveService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+
+            var result: RestoreResult? = null
+            var thrown: Throwable? = null
+            var cancelTriggered = false
+            lateinit var job: Job
+            job = launch {
+                try {
+                    result = liveService.confirmRestore(
+                        preview = preview,
+                        safetyBackupPassword = password,
+                        limits = fastLimits,
+                        onProgress = { progress ->
+                            if (progress.phase == BackupProgressPhase.APPLYING_RESTORE && !cancelTriggered) {
+                                cancelTriggered = true
+                                job.cancel()
+                            }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    thrown = t
+                }
+            }
+            job.join()
+
+            assertTrue("job.cancel() must have fired during APPLYING_RESTORE", cancelTriggered)
+            assertNull("confirmRestore must NOT throw CancellationException once APPLYING_RESTORE began: $thrown", thrown)
+            assertNotNull("confirmRestore must return RestoreResult", result)
+            assertEquals(2L, result!!.newGeneration)
+            assertEquals(srcState, captureFullState(liveDb))
+            assertNotNull("Safety backup must be promoted after commit", liveService.getLatestSafetyBackup())
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2SafDeleteWarningDistinguishesDeletedTrueAndFalse() {
+        val cancelDeleted = BackupViewModel.formatExportCancelledMessage(deletedIncompleteFile = true)
+        assertTrue(cancelDeleted.contains("удалён"))
+        assertFalse(cancelDeleted.contains("вручную"))
+
+        val cancelNotDeleted = BackupViewModel.formatExportCancelledMessage(deletedIncompleteFile = false)
+        assertTrue(cancelNotDeleted.contains("Android не позволил удалить незавершённый файл"))
+        assertTrue(cancelNotDeleted.contains("вручную"))
+
+        val safetyCancelNotDeleted = BackupViewModel.formatExportCancelledMessage(
+            deletedIncompleteFile = false,
+            isSafetyBackup = true,
+        )
+        assertTrue(safetyCancelNotDeleted.contains("Android не позволил удалить незавершённый файл"))
+
+        val errorDeleted = BackupViewModel.formatExportErrorMessage("Ошибка записи", deletedIncompleteFile = true)
+        assertTrue(errorDeleted.contains("Ошибка записи"))
+        assertTrue(errorDeleted.contains("удалён"))
+        assertFalse(errorDeleted.contains("вручную"))
+
+        val errorNotDeleted = BackupViewModel.formatExportErrorMessage("Ошибка записи", deletedIncompleteFile = false)
+        assertTrue(errorNotDeleted.contains("Ошибка записи"))
+        assertTrue(errorNotDeleted.contains("Android не позволил удалить незавершённый файл"))
+        assertTrue(errorNotDeleted.contains("вручную"))
+    }
+
+    @Test
     fun p3CleanupOrphanedTempFilesDeletesStaleCacheAndPreservesSafetyBackup() = runTest {
         val db = newInMemoryDb()
         val cacheDir = newTempCacheDir("sakuta-s41-p3-cache-")
         val safetyDir = newTempCacheDir("sakuta-s41-p3-safety-")
+        val outFile = File(cacheDir, "active-export.sktb")
+        val password = "P3-Sync-Password-2026".toCharArray()
 
         try {
+            populateRichLedger(db)
             val orphans = listOf(
                 File(cacheDir, "sakuta-backup-orphan.tmp"),
                 File(cacheDir, "sakuta-restore-orphan.tmp"),
@@ -1308,8 +1479,24 @@ class S41FullBackupRestoreTest {
             val safetyMeta = File(safetyDir, "latest-safety-backup.meta.json").apply { writeText("{}") }
 
             val service = FullLedgerBackupService(appContext(), db, cacheDir, safetyDir)
-            service.cleanupOrphanedTempFiles()
 
+            // 1. While an operation is actively running, cleanupOrphanedTempFiles() MUST skip safely (return false).
+            var cleanupDuringActive: Boolean? = null
+            service.exportToFile(
+                destinationFile = outFile,
+                password = password,
+                limits = fastLimits,
+                onProgress = { progress ->
+                    if (progress.phase == BackupProgressPhase.ENCRYPTING && cleanupDuringActive == null) {
+                        cleanupDuringActive = service.cleanupOrphanedTempFiles()
+                    }
+                },
+            )
+            assertEquals("Cleanup must be skipped while active temp operation is in progress", false, cleanupDuringActive)
+            assertTrue("Orphans were not touched while active op was running", orphans.first().exists())
+
+            // 2. Once idle, cleanupOrphanedTempFiles() returns true, deletes all orphans, and preserves unrelated + safetyDir.
+            assertTrue(service.cleanupOrphanedTempFiles())
             for (orphan in orphans) {
                 assertFalse("Orphan should be deleted: ${orphan.name}", orphan.exists())
             }
