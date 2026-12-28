@@ -26,7 +26,10 @@
   - Обновлена версия до `0.1.0` (`versionCode = 5`).
 
 ## 4. Тесты и проверки
-- Регрессионные тесты `S41FullBackupRestoreTest.kt` и прогон GitHub Actions CI выполняются на следующем шаге (`@qa-ci`).
+- **Unit + Robolectric (GitHub Actions CI, PR #6):** 47 пройдено, 0 провалено, 0 пропущено (включая 6 комплексных регрессионных наборов `S41FullBackupRestoreTest.kt`: полный цикл Room v2, исключение `drafts`/`receipts`/`s0_probe_entries` и локальный `generation + 1`, чистая установка и повторное восстановление без дублей, негативные сценарии T10, блокировка при изменении БД после предпросмотра, отказ страховочной копии, регрессия `generation` в `OperationEditorViewModel` / отложенных командах / черновиках + идемпотентность/конфликт `commandId`, переживание `bankId`/allocations и повторный импорт без дублей).
+- **Сборка и проверки CI:** `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверка манифеста — всё успешно (код выхода 0).
+- **Доступные артефакты PR CI (до merge):** `sakuta-debug-apk`, `sakuta-release-unsigned-apk`, `sakuta-reports`.
+- **Не проверено автоматически:** `:app:connectedDebugAndroidTest` и ручная проверка на Redmi Note 14 Pro 4G (нет подключённого эмулятора/устройства в CI).
 
 ## 5. Следующее действие
-- Написать и прогнать `S41FullBackupRestoreTest.kt`, проверить diff, открыть PR в `main` и дождаться зелёного GitHub Actions CI.
+- Аудит PR #6 владельцем (Codex/Astra по желанию владельца) и ручная проверка на Redmi (через Debug APK из CI или после merge в `main` — через ручной `android-release.yml`). PR #6 не смержен.
