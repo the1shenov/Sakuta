@@ -15,13 +15,11 @@ import com.the1shenov.sakuta.domain.CategoryKind
 import com.the1shenov.sakuta.domain.OperationKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -33,13 +31,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.LocalDate
+import java.util.concurrent.Executor
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class S3ScenariosT11ToT13Test {
 
-    private val testDispatcher = StandardTestDispatcher()
+    private val testDispatcher = UnconfinedTestDispatcher()
     private lateinit var db: SakutaDatabase
     private lateinit var repo: LedgerRepository
     private lateinit var draftStore: DraftStore
@@ -48,8 +47,11 @@ class S3ScenariosT11ToT13Test {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val directExecutor = Executor { it.run() }
         db = Room.inMemoryDatabaseBuilder(context, SakutaDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor(directExecutor)
+            .setTransactionExecutor(directExecutor)
             .build()
         repo = LedgerRepository(db)
         draftStore = DraftStore(db)
@@ -73,7 +75,8 @@ class S3ScenariosT11ToT13Test {
         val handle1 = SavedStateHandle()
         val vm1 = OperationEditorViewModel(repo, draftStore, handle1) { today }
         vm1.openNew("cash")
-        withTimeout(5_000) { vm1.state.first { it.isReady } }
+        advanceUntilIdle()
+        assertTrue(vm1.state.value.isReady)
         vm1.onAmountChange("17,00")
         vm1.onNoteChange("Автобус 1")
         advanceUntilIdle()
@@ -85,14 +88,15 @@ class S3ScenariosT11ToT13Test {
         val handle2 = SavedStateHandle(mapOf(OperationEditorViewModel.KEY_DRAFT_ID to persistedDraftId))
         val vm2 = OperationEditorViewModel(repo, draftStore, handle2) { today }
         vm2.openNew("cash")
-        withTimeout(5_000) { vm2.state.first { it.isReady } }
+        advanceUntilIdle()
+        assertTrue(vm2.state.value.isReady)
         assertEquals("17,00", vm2.state.value.amountRaw)
         assertEquals("Автобус 1", vm2.state.value.note)
 
         // Double-tap submit -> only ONE 17,00 expense recorded!
         vm2.submit()
         vm2.submit()
-        withTimeout(5_000) { vm2.state.first { it.savedOperationId != null } }
+        advanceUntilIdle()
         assertNotNull(vm2.state.value.savedOperationId)
         assertNull(draftStore.loadDraft(persistedDraftId!!))
 
@@ -105,7 +109,7 @@ class S3ScenariosT11ToT13Test {
         val handleCrash = SavedStateHandle(mapOf(OperationEditorViewModel.KEY_DRAFT_ID to persistedDraftId))
         val vmCrash = OperationEditorViewModel(repo, draftStore, handleCrash) { today }
         vmCrash.openNew("cash")
-        withTimeout(5_000) { vmCrash.state.first { it.isReady } }
+        advanceUntilIdle()
         assertTrue(vmCrash.state.value.wasReplayed)
         assertEquals(1, repo.readLedgerSnapshot().operations.size)
 
@@ -113,12 +117,13 @@ class S3ScenariosT11ToT13Test {
         val handle3 = SavedStateHandle()
         val vm3 = OperationEditorViewModel(repo, draftStore, handle3) { today }
         vm3.openNew("cash")
-        withTimeout(5_000) { vm3.state.first { it.isReady } }
+        advanceUntilIdle()
+        assertTrue(vm3.state.value.isReady)
         vm3.onAmountChange("17")
         vm3.onNoteChange("Автобус 2")
         advanceUntilIdle()
         vm3.submit()
-        withTimeout(5_000) { vm3.state.first { it.savedOperationId != null } }
+        advanceUntilIdle()
 
         val snapAfterSecond = repo.readLedgerSnapshot()
         assertEquals(2, snapAfterSecond.operations.size)
@@ -146,19 +151,20 @@ class S3ScenariosT11ToT13Test {
         val form2 = OperationEditorViewModel(repo, draftStore, SavedStateHandle()) { today }
         form1.openForEdit("op_100")
         form2.openForEdit("op_100")
-        withTimeout(5_000) { form1.state.first { it.isReady } }
-        withTimeout(5_000) { form2.state.first { it.isReady } }
+        advanceUntilIdle()
+        assertTrue(form1.state.value.isReady)
+        assertTrue(form2.state.value.isReady)
 
         // Form 1 updates 100 -> 125,50 (version becomes 2).
         form1.onAmountChange("125,50")
         form1.submit()
-        withTimeout(5_000) { form1.state.first { it.savedOperationId != null } }
+        advanceUntilIdle()
         assertNotNull(form1.state.value.savedOperationId)
 
         // Form 2 with stale version=1 tries to write 90 -> MUST fail with VersionConflict and keep 125,50 in DB.
         form2.onAmountChange("90")
         form2.submit()
-        withTimeout(5_000) { form2.state.first { it.conflict is EditorConflict.VersionConflict } }
+        advanceUntilIdle()
         assertTrue(form2.state.value.conflict is EditorConflict.VersionConflict)
         assertEquals("90", form2.state.value.amountRaw)
         assertEquals(-12_550L, repo.readLedgerSnapshot().postings.single().signedMinor)
@@ -166,7 +172,7 @@ class S3ScenariosT11ToT13Test {
         // Simulate restore (generation bumps from 1 -> 2).
         repo.bumpGenerationForRestore()
         form2.submit()
-        withTimeout(5_000) { form2.state.first { it.conflict is EditorConflict.GenerationMismatch } }
+        advanceUntilIdle()
         assertTrue(form2.state.value.conflict is EditorConflict.GenerationMismatch)
         assertEquals(-12_550L, repo.readLedgerSnapshot().postings.single().signedMinor)
     }
