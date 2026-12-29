@@ -1878,8 +1878,13 @@ class S41FullBackupRestoreTest {
             assertEquals(321_000L, surfacedDuringOutage!!.totals.activeAccountsBalanceMinor)
 
             // Once DB is readable again at generation 2, recovery completes promotion cleanly.
-            healthyDb.openHelper.writableDatabase.execSQL(
-                "INSERT OR REPLACE INTO datasets(id, generation, revision, updatedAtEpochMs) VALUES (1, 2, 1, 1000)",
+            healthyDb.datasetDao().insert(
+                com.the1shenov.sakuta.data.DatasetEntity(
+                    id = 1,
+                    generation = 2L,
+                    revision = 1L,
+                    updatedAtEpochMs = 1000L,
+                ),
             )
             val recoveredService = FullLedgerBackupService(appContext(), healthyDb, cacheDir, safetyDir)
             assertTrue(recoveredService.recoverPendingSafetyBackups())
