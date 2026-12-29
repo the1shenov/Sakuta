@@ -1029,6 +1029,54 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun incompleteImportGraphIsRejectedEvenWithMatchingGlobalCountsAndValidEncryption() = runTest {
+        val db = newInMemoryDb()
+        val cache = newTempCacheDir("import-validation-")
+        val password = "synthetic-import-check".toCharArray()
+        val file = File(cache, "initial.sktb")
+        try {
+            populateRichLedger(db)
+            val service = FullLedgerBackupService(appContext(), db, cache)
+            service.exportToFile(file, password, fastLimits)
+            val initial = service.prepareRestorePreview(file, password, fastLimits).snapshot
+            val before = captureFullState(db)
+            val row = initial.importRows.first()
+            val reduced = initial.allocations.filterNot { it.rowId == row.id }
+            assertTrue(reduced.size < initial.allocations.size)
+            val unlinked = initial.copy(
+                allocations = reduced,
+                counts = initial.counts.copy(allocations = reduced.size),
+            )
+            val missingRow = unlinked.copy(
+                importRows = initial.importRows.drop(1),
+                counts = unlinked.counts.copy(importRows = initial.importRows.size - 1),
+            )
+            val badTotals = initial.copy(importBatches = initial.importBatches.map {
+                it.copy(computedDebitMinor = it.computedDebitMinor + 1L)
+            })
+            val badCheck = initial.copy(reconciliations = initial.reconciliations.map {
+                it.copy(accountId = "acc_cash")
+            })
+            val skippedWithLinks = initial.copy(importRows = initial.importRows.map {
+                it.copy(decision = ImportRowDecision.SKIPPED.name)
+            })
+            for (invalid in listOf(unlinked, missingRow, badTotals, badCheck, skippedWithLinks)) {
+                val plain = ByteArrayOutputStream().also { FullLedgerSnapshotCodec.encode(invalid, it) }
+                val encoded = ByteArrayOutputStream()
+                BackupContainer.encrypt(plain.toByteArray().inputStream(), plain.size().toLong(),
+                    encoded, password, limits = fastLimits)
+                assertBackupFails(BackupErrorCode.INVALID_FORMAT) {
+                    service.prepareRestorePreview(encoded.toByteArray().inputStream(), password, fastLimits)
+                }
+                assertEquals(before, captureFullState(db))
+            }
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
     fun bankIdAndAllocationsSurviveRestoreAndReimportWithoutReceiptsCreatesZeroDuplicates() = runTest {
         val srcDb = newInMemoryDb()
         val restoredDb = newInMemoryDb()

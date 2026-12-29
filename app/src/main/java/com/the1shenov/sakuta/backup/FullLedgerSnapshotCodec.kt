@@ -475,19 +475,23 @@ object FullLedgerSnapshotCodec {
             throw BackupException(BackupErrorCode.INVALID_FORMAT, "Отсутствует поле settings")
         }
 
-        val sortedOperations = validateDomainAndOrder(
-            accounts = parsedAccounts,
-            categories = parsedCategories,
-            operations = parsedOperations,
-            postings = parsedPostings,
-            importBatches = parsedBatches,
-            importRows = parsedRows,
-            allocations = parsedAllocations,
-            reconciliations = parsedReconciliations,
-            settings = settings,
-            declaredCounts = parsedCounts,
-            declaredTotals = parsedTotals,
-        )
+        val sortedOperations = try {
+            validateDomainAndOrder(
+                accounts = parsedAccounts,
+                categories = parsedCategories,
+                operations = parsedOperations,
+                postings = parsedPostings,
+                importBatches = parsedBatches,
+                importRows = parsedRows,
+                allocations = parsedAllocations,
+                reconciliations = parsedReconciliations,
+                settings = settings,
+                declaredCounts = parsedCounts,
+                declaredTotals = parsedTotals,
+            )
+        } catch (e: MoneyOverflowException) {
+            throw BackupException(BackupErrorCode.INVALID_FORMAT, "Переполнение при расчёте итогов снимка", e)
+        }
 
         return FullLedgerSnapshot(
             snapshotFormatVersion = ver,
@@ -596,6 +600,9 @@ object FullLedgerSnapshotCodec {
             if (batchesById.put(b.id, b) != null) invalid("Дублирующийся id пакета импорта: ${b.id}")
         }
 
+        // Recompute each batch including unresolved rows, as in commitStatementImport.
+        class Turnover(var count: Int = 0, var debit: Long = 0L, var credit: Long = 0L)
+        val turnovers = HashMap<String, Turnover>()
         val rowsById = LinkedHashMap<String, ImportRowEntity>(importRows.size)
         for (r in importRows) {
             if (r.id.isBlank()) invalid("Пустой id строки импорта")
@@ -609,6 +616,19 @@ object FullLedgerSnapshotCodec {
             if (r.postedOn != null) requireLocalDate(r.postedOn, "ImportRow.postedOn")
             requireEnum<ImportRowDecision>(r.decision, "ImportRow.decision")
             if (rowsById.put(r.id, r) != null) invalid("Дублирующийся id строки импорта: ${r.id}")
+            val turnover = turnovers.getOrPut(r.batchId) { Turnover() }
+            turnover.count++
+            when {
+                r.signedMinor < 0L -> turnover.debit = CheckedMoneyMath.addExact(turnover.debit, absLong(r.signedMinor))
+                r.signedMinor > 0L -> turnover.credit = CheckedMoneyMath.addExact(turnover.credit, r.signedMinor)
+                else -> invalid("Нулевая сумма в строке выписки")
+            }
+        }
+        for (batch in importBatches) {
+            val actual = turnovers[batch.id] ?: Turnover()
+            if (actual.count != batch.rowCount || actual.debit != batch.computedDebitMinor ||
+                actual.credit != batch.computedCreditMinor
+            ) invalid("Количество строк или обороты не совпадают с итогами пакета импорта")
         }
 
         // Validate Allocation invariants (unique pair, same account, same sign, row totals, batch cap).
@@ -631,6 +651,9 @@ object FullLedgerSnapshotCodec {
             if (posting.accountId != batch.accountId) {
                 invalid("Связь Allocation ${al.id} соединяет разные счета (${posting.accountId} != ${batch.accountId})")
             }
+            if (operationsById.getValue(posting.operationId).cancelled || posting.status != PostingStatus.POSTED.name ||
+                row.postedOn == null || row.postedOn != posting.postedOn
+            ) invalid("Связанное движение отменено или не подтверждено на дату выписки")
             if (al.signedMinor == 0L ||
                 signum(al.signedMinor) != signum(row.signedMinor) ||
                 signum(al.signedMinor) != signum(posting.signedMinor)
@@ -645,11 +668,13 @@ object FullLedgerSnapshotCodec {
             }
             allocSumByBatchPosting[bpKey] = batchPostingSum
         }
-        for ((rowId, sum) in allocSumByRow) {
-            val row = rowsById.getValue(rowId)
-            if (sum != row.signedMinor) {
-                invalid("Сумма Allocation для строки $rowId ($sum) не равна сумме строки (${row.signedMinor})")
-            }
+        // Iterate over rows, including any that lost ALL allocations in transit.
+        for (row in importRows) {
+            val sum = allocSumByRow[row.id]
+            val unresolved = row.decision == ImportRowDecision.SKIPPED.name ||
+                row.decision == ImportRowDecision.CONFLICT.name
+            if (unresolved && sum != null) invalid("Неразрешённая строка выписки связана с движением")
+            if (!unresolved && sum != row.signedMinor) invalid("Нет полного распределения подтверждённой строки выписки")
         }
 
         val recIds = HashSet<String>(reconciliations.size)
@@ -659,8 +684,11 @@ object FullLedgerSnapshotCodec {
             if (!accountsById.containsKey(rc.accountId)) {
                 invalid("Сверка ${rc.id} ссылается на отсутствующий счёт ${rc.accountId}")
             }
-            if (rc.batchId != null && !batchesById.containsKey(rc.batchId)) {
-                invalid("Сверка ${rc.id} ссылается на отсутствующий пакет ${rc.batchId}")
+            if (rc.batchId != null) {
+                val batch = batchesById[rc.batchId] ?: invalid("Отсутствует пакет сверки")
+                if (batch.accountId != rc.accountId || batch.periodStart != rc.periodStart ||
+                    batch.periodEnd != rc.periodEnd
+                ) invalid("Счёт или период сверки не совпадает с пакетом выписки")
             }
             val start = requireLocalDate(rc.periodStart, "Reconciliation.periodStart")
             val end = requireLocalDate(rc.periodEnd, "Reconciliation.periodEnd")
@@ -676,11 +704,7 @@ object FullLedgerSnapshotCodec {
             }
         }
 
-        val actualTotals = try {
-            computeTotals(accounts, sortedOperations, postings)
-        } catch (e: MoneyOverflowException) {
-            throw BackupException(BackupErrorCode.INVALID_FORMAT, "Переполнение при расчёте итогов снимка: ${e.message}", e)
-        }
+        val actualTotals = computeTotals(accounts, sortedOperations, postings)
         if (actualTotals != declaredTotals) {
             throw BackupException(
                 BackupErrorCode.INVALID_FORMAT,
