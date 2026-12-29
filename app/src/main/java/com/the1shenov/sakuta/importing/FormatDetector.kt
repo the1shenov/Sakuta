@@ -17,11 +17,18 @@ object FormatDetector {
         if (bytes.size >= ZIP_MAGIC.size && startsWith(bytes, ZIP_MAGIC)) {
             return SpreadsheetFormat.XLSX
         }
-        throw ImportFailureException(
-            sheetName = null,
-            rowNumber1Based = null,
-            reason = "Неподдерживаемый или повреждённый формат файла (ожидается XLS BIFF8 или XLSX)",
-        )
+        val prefix = String(bytes, 0, minOf(bytes.size, 8192), Charsets.UTF_8)
+            .removePrefix("\uFEFF").trimStart().lowercase()
+        return when {
+            prefix.startsWith("%pdf-") -> throw ImportFailureException(null, null, "PDF не поддерживается. Выберите табличную выписку XLS.")
+            prefix.startsWith("<") && "urn:schemas-microsoft-com:office:spreadsheet" in prefix &&
+                "workbook" in prefix -> SpreadsheetFormat.SPREADSHEET_ML
+            prefix.startsWith("<") && ("<html" in prefix || "<table" in prefix ||
+                "<!doctype html" in prefix) -> SpreadsheetFormat.HTML
+            listOf(';', ',', '\t').any { prefix.substringBefore('\n').count { c -> c == it } >= 2 } ->
+                throw ImportFailureException(null, null, "CSV не поддерживается. Выберите табличную выписку XLS.")
+            else -> throw ImportFailureException(null, null, "Неизвестный формат выписки. Нужна таблица XLS, XLSX, HTML или SpreadsheetML.")
+        }
     }
 
     fun readBounded(
@@ -36,6 +43,7 @@ object FormatDetector {
             if (isCancelled()) throw ImportCancelledException()
             val n = input.read(buf)
             if (n < 0) break
+            if (n == 0) throw ImportFailureException(null, null, "Прервано чтение файла")
             total += n
             if (total > maxBytes) {
                 throw ImportFailureException(

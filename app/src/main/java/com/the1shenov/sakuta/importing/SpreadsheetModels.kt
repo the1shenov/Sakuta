@@ -2,9 +2,11 @@ package com.the1shenov.sakuta.importing
 
 import java.time.LocalDate
 
-enum class SpreadsheetFormat {
-    XLS_BIFF8,
-    XLSX,
+enum class SpreadsheetFormat(val title: String) {
+    XLS_BIFF8("XLS (BIFF8)"),
+    XLSX("XLSX"),
+    HTML("HTML"),
+    SPREADSHEET_ML("SpreadsheetML"),
 }
 
 data class ImportLimits(
@@ -14,9 +16,11 @@ data class ImportLimits(
     val maxSheets: Int = 16,
     val maxRowsPerSheet: Int = 10_000,
     val maxCellsPerRow: Int = 64,
-    val maxTotalCells: Int = 500_000,
+    val maxTotalCells: Int = 150_000,
     val maxSharedStrings: Int = 100_000,
     val maxCellTextLength: Int = 4_096,
+    val maxTotalTextLength: Int = 2_000_000,
+    val maxXmlPartBytes: Int = 16 * 1024 * 1024,
 )
 
 sealed interface CellValue {
@@ -77,6 +81,9 @@ data class MbankStatementRow(
     /** Reliable text ID preserving leading zeros; null if absent or numeric/truncated. */
     val reliableBankId: String?,
     val rawBankId: String?,
+    val section: Int = 1,
+    val postedOn: LocalDate? = null,
+    val usedPostingDate: Boolean = false,
 )
 
 data class MbankStatement(
@@ -90,4 +97,15 @@ data class MbankStatement(
     val arithmeticValid: Boolean?,
     val rows: List<MbankStatementRow>,
     val decompressedBytes: Long,
+    val declaredDebitMinor: Long? = null,
+    val declaredCreditMinor: Long? = null,
 )
+
+/** Preserve decimal text for money. Only the Excel date decoder needs a serial. */
+internal fun excelNumber(raw: String, sheet: String, row: Int): CellValue.NumberValue {
+    val n = if (raw.length <= 64) raw.toBigDecimalOrNull() else null
+    if (n == null || n.scale() !in -20..20 || n.precision() > 24) {
+        throw ImportFailureException(sheet, row, "Число выходит за пределы допустимой точности")
+    }
+    return CellValue.NumberValue(n.toPlainString(), n.toDouble())
+}
