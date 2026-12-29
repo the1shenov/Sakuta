@@ -157,6 +157,7 @@ class FullLedgerBackupService(
     private val clockEpochMs: () -> Long = System::currentTimeMillis,
     private val freeSpaceProvider: FreeSpaceProvider = FreeSpaceProvider { dir -> dir.usableSpace },
     internal val fileMover: (File, File) -> Unit = Companion::defaultMoveAtomicallyOrReplace,
+    internal val beforeApplyRestoreHook: (() -> Unit)? = null,
 ) {
 
     fun defaultBackupFileName(epochMs: Long = clockEpochMs()): String =
@@ -170,13 +171,16 @@ class FullLedgerBackupService(
      * committed Room restore, or removes uncommitted `pending-safety-*` files if the process died
      * before Room commit. Never deletes a potentially sole surviving safety backup.
      *
-     * Returns `false` if skipped because another backup/restore operation is currently active.
+     * Returns `false` if skipped because another backup/restore operation is currently active,
+     * and marks deferred recovery so it will re-run automatically when the active operation exits.
      */
     fun recoverPendingSafetyBackups(): Boolean {
         return synchronized(tempOpsLock) {
-            if (activeTempOps > 0) {
+            if (activeTempOps > 0 || restoreInProgress) {
+                deferredRecoveryNeeded = true
                 return@synchronized false
             }
+            deferredRecoveryNeeded = false
             recoverPendingSafetyBackupsLocked()
             true
         }
@@ -184,7 +188,8 @@ class FullLedgerBackupService(
 
     fun getLatestSafetyBackup(): SafetyBackupInfo? {
         return synchronized(tempOpsLock) {
-            if (activeTempOps == 0) {
+            if (activeTempOps == 0 && !restoreInProgress) {
+                deferredRecoveryNeeded = false
                 runCatching { recoverPendingSafetyBackupsLocked() }
             }
             val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrNull()
@@ -194,7 +199,7 @@ class FullLedgerBackupService(
 
     fun deleteLatestSafetyBackup(): Boolean {
         return synchronized(tempOpsLock) {
-            if (activeTempOps > 0) {
+            if (activeTempOps > 0 || restoreInProgress) {
                 return@synchronized false
             }
             var deletedAny = false
@@ -217,27 +222,29 @@ class FullLedgerBackupService(
         sourceFile: File? = null,
         isCancelled: () -> Boolean = { false },
     ): Long = withContext(Dispatchers.IO) {
-        val checkCancel = cancelChecker(isCancelled)
-        checkCancel()
-        val sktbFile = sourceFile
-            ?: getLatestSafetyBackup()?.file
-            ?: File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-        if (!sktbFile.isFile || sktbFile.length() <= 0L) {
-            throw BackupException(BackupErrorCode.INVALID_FORMAT, "Страховочная копия не найдена")
-        }
-        var copied = 0L
-        sktbFile.inputStream().buffered(64 * 1024).use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                checkCancel()
-                val n = input.read(buf)
-                if (n < 0) break
-                outputStream.write(buf, 0, n)
-                copied += n.toLong()
+        withActiveTempOp {
+            val checkCancel = cancelChecker(isCancelled)
+            checkCancel()
+            val sktbFile = sourceFile
+                ?: getLatestSafetyBackup()?.file
+                ?: File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+            if (!sktbFile.isFile || sktbFile.length() <= 0L) {
+                throw BackupException(BackupErrorCode.INVALID_FORMAT, "Страховочная копия не найдена")
             }
-            outputStream.flush()
+            var copied = 0L
+            sktbFile.inputStream().buffered(64 * 1024).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    checkCancel()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    outputStream.write(buf, 0, n)
+                    copied += n.toLong()
+                }
+                outputStream.flush()
+            }
+            copied
         }
-        copied
     }
 
     suspend fun exportToFile(
@@ -489,129 +496,141 @@ class FullLedgerBackupService(
             throw SafetyBackupFailedException("Пароль страховочной копии не может быть пустым")
         }
 
+        // Acquire a single continuous protection scope covering BOTH Phase 1 (staging pending safety)
+        // AND Phase 2 (integrity verification, atomic Room commit, and promotion) with ZERO gap
+        // across dispatcher hops, while also rejecting concurrent second confirmRestore calls.
+        acquireRestoreProtection()
+
         // Block 1 (cancellable): pre-flight checks + create & verify pending-safety-* WITHOUT
         // touching existing latest-safety-backup.sktb.
         var stagedSafety: PendingSafetyBackup? = null
         val pendingSafety: PendingSafetyBackup = try {
             withContext(Dispatchers.IO) {
-                withActiveTempOp {
-                    val checkCancel = cancelChecker(isCancelled)
-                    checkCancel()
+                val checkCancel = cancelChecker(isCancelled)
+                checkCancel()
 
-                    val (preDataset, currentLiveSnapshot) = readLiveStateForPreview()
-                    ensurePreviewMatchesLive(preview, preDataset)
-                    checkCancel()
+                val (preDataset, currentLiveSnapshot) = readLiveStateForPreview()
+                ensurePreviewMatchesLive(preview, preDataset)
+                checkCancel()
 
-                    onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
-                    val expectedTargetGeneration = CheckedMoneyMath.addExact(preDataset.generation, 1L)
-                    val staged = createVerifyAndStagePendingSafetyBackup(
-                        liveSnapshot = currentLiveSnapshot,
-                        safetyBackupPassword = safetyBackupPassword,
-                        expectedTargetGeneration = expectedTargetGeneration,
-                        limits = limits,
-                        checkCancel = checkCancel,
-                    )
-                    stagedSafety = staged
-                    checkCancel()
-                    staged
-                }
+                onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
+                val expectedTargetGeneration = CheckedMoneyMath.addExact(preDataset.generation, 1L)
+                val staged = createVerifyAndStagePendingSafetyBackup(
+                    liveSnapshot = currentLiveSnapshot,
+                    safetyBackupPassword = safetyBackupPassword,
+                    expectedTargetGeneration = expectedTargetGeneration,
+                    limits = limits,
+                    checkCancel = checkCancel,
+                )
+                stagedSafety = staged
+                checkCancel()
+                staged
             }
         } catch (t: Throwable) {
             stagedSafety?.deleteQuietly()
+            releaseRestoreProtection(onIoThread = false)
             throw t
         }
 
-        // Block 2 (non-cancellable): atomic DB replacement + promote pending-safety-* -> latest-safety-backup.*
+        // Block 2 (non-cancellable): verify pending safety integrity + atomic DB replacement +
+        // promote pending-safety-* -> latest-safety-backup.*.
         // Uses suspendCoroutine (resumeWith, not resumeCancellableWith) so even if the caller's Job
         // is cancelled during APPLYING_RESTORE, the transaction completes and returns RestoreResult
         // instead of swallowing it with JobCancellationException.
         return suspendCoroutine { cont ->
             CoroutineScope(Dispatchers.IO + NonCancellable).launch {
-                cont.resumeWith(
+                val outcome = try {
                     runCatching {
-                        withActiveTempOp {
-                            onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
+                        beforeApplyRestoreHook?.invoke()
 
-                            val committed = try {
-                                db.withTransaction {
-                                    val existingDataset = db.datasetDao().get()
-                                    val liveDataset = existingDataset ?: DatasetEntity(
-                                        id = 1,
-                                        generation = 1L,
-                                        revision = 0L,
-                                        updatedAtEpochMs = clockEpochMs(),
-                                    ).also { db.datasetDao().insert(it) }
+                        // Verify the exact staged pending .sktb + .meta.json (ID, size, SHA-256,
+                        // expected generation) BEFORE starting any destructive DB write.
+                        verifyPendingSafetyBeforeApply(pendingSafety)
 
-                                    // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
-                                    ensurePreviewMatchesLive(preview, liveDataset)
+                        onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
 
-                                    // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
-                                    db.importDao().deleteAllAllocations()
-                                    db.reconciliationDao().deleteAll()
-                                    db.importDao().deleteAllRows()
-                                    db.importDao().deleteAllBatches()
-                                    db.postingDao().deleteAll()
-                                    db.operationDao().clearOriginalLinks()
-                                    db.operationDao().deleteAll()
-                                    db.categoryDao().deleteAll()
-                                    db.accountDao().deleteAll()
-                                    db.settingsDao().deleteAll()
-                                    db.draftDao().deleteAll()
-                                    db.receiptDao().deleteAll()
+                        val committed = try {
+                            db.withTransaction {
+                                val existingDataset = db.datasetDao().get()
+                                val liveDataset = existingDataset ?: DatasetEntity(
+                                    id = 1,
+                                    generation = 1L,
+                                    revision = 0L,
+                                    updatedAtEpochMs = clockEpochMs(),
+                                ).also { db.datasetDao().insert(it) }
 
-                                    // 2. Insert all validated working tables in FK-safe order.
-                                    val snap = preview.snapshot
-                                    if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
-                                    if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
-                                    if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
-                                    if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
-                                    if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
-                                    if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
-                                    if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
-                                    if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
-                                    if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
+                                // Re-verify generation & revision INSIDE the write transaction to prevent TOCTOU races.
+                                ensurePreviewMatchesLive(preview, liveDataset)
 
-                                    // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
-                                    val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
-                                    val now = clockEpochMs()
-                                    db.datasetDao().update(
-                                        liveDataset.copy(
-                                            generation = nextGeneration,
-                                            revision = 1L,
-                                            updatedAtEpochMs = now,
-                                        ),
-                                    )
+                                // 1. Clear all working tables + drafts + receipts in FK-safe order (s0_probe_entries untouched).
+                                db.importDao().deleteAllAllocations()
+                                db.reconciliationDao().deleteAll()
+                                db.importDao().deleteAllRows()
+                                db.importDao().deleteAllBatches()
+                                db.postingDao().deleteAll()
+                                db.operationDao().clearOriginalLinks()
+                                db.operationDao().deleteAll()
+                                db.categoryDao().deleteAll()
+                                db.accountDao().deleteAll()
+                                db.settingsDao().deleteAll()
+                                db.draftDao().deleteAll()
+                                db.receiptDao().deleteAll()
 
-                                    RestoreResult(
-                                        newGeneration = nextGeneration,
-                                        newRevision = 1L,
-                                        restoredAtEpochMs = now,
-                                        counts = snap.counts,
-                                        totals = snap.totals,
-                                    )
-                                }
-                            } catch (t: Throwable) {
-                                // Transaction failed/rolled back: delete ONLY pending-safety-*, preserving latest-safety-backup!
-                                pendingSafety.deleteQuietly()
-                                throw t
+                                // 2. Insert all validated working tables in FK-safe order.
+                                val snap = preview.snapshot
+                                if (snap.accounts.isNotEmpty()) db.accountDao().insertAll(snap.accounts)
+                                if (snap.categories.isNotEmpty()) db.categoryDao().insertAll(snap.categories)
+                                if (snap.operations.isNotEmpty()) db.operationDao().insertAll(snap.operations)
+                                if (snap.postings.isNotEmpty()) db.postingDao().insertAll(snap.postings)
+                                if (snap.importBatches.isNotEmpty()) db.importDao().insertBatches(snap.importBatches)
+                                if (snap.importRows.isNotEmpty()) db.importDao().insertRows(snap.importRows)
+                                if (snap.allocations.isNotEmpty()) db.importDao().insertAllocations(snap.allocations)
+                                if (snap.reconciliations.isNotEmpty()) db.reconciliationDao().insertAll(snap.reconciliations)
+                                if (snap.settings != null) db.settingsDao().upsert(snap.settings.copy(id = 1))
+
+                                // 3. Increment LOCAL generation (+1), reset revision to 1 (never copy generation from file).
+                                val nextGeneration = CheckedMoneyMath.addExact(liveDataset.generation, 1L)
+                                val now = clockEpochMs()
+                                db.datasetDao().update(
+                                    liveDataset.copy(
+                                        generation = nextGeneration,
+                                        revision = 1L,
+                                        updatedAtEpochMs = now,
+                                    ),
+                                )
+
+                                RestoreResult(
+                                    newGeneration = nextGeneration,
+                                    newRevision = 1L,
+                                    restoredAtEpochMs = now,
+                                    counts = snap.counts,
+                                    totals = snap.totals,
+                                )
                             }
-
-                            // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
-                            val promotionOutcome = promotePendingSafetyBackup(
-                                pendingSafety = pendingSafety,
-                                committedGeneration = committed.newGeneration,
-                            )
-
-                            val finalResult = committed.copy(
-                                safetyBackup = promotionOutcome.safetyBackup,
-                                safetyBackupStatus = promotionOutcome.status,
-                                safetyBackupWarning = promotionOutcome.warning,
-                            )
-                            onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
-                            finalResult
+                        } catch (t: Throwable) {
+                            // Transaction failed/rolled back: delete ONLY pending-safety-*, preserving latest-safety-backup!
+                            pendingSafety.deleteQuietly()
+                            throw t
                         }
-                    },
-                )
+
+                        // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
+                        val promotionOutcome = promotePendingSafetyBackup(
+                            pendingSafety = pendingSafety,
+                            committedGeneration = committed.newGeneration,
+                        )
+
+                        val finalResult = committed.copy(
+                            safetyBackup = promotionOutcome.safetyBackup,
+                            safetyBackupStatus = promotionOutcome.status,
+                            safetyBackupWarning = promotionOutcome.warning,
+                        )
+                        onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+                        finalResult
+                    }
+                } finally {
+                    releaseRestoreProtection(onIoThread = true)
+                }
+                cont.resumeWith(outcome)
             }
         }
     }
@@ -1016,6 +1035,68 @@ class FullLedgerBackupService(
                 runCatching { if (pendingMetaFile.exists()) pendingMetaFile.delete() }
             }
             Arrays.fill(passwordCopy, '\u0000')
+        }
+    }
+
+    private fun acquireRestoreProtection() {
+        val acquired = synchronized(tempOpsLock) {
+            if (restoreInProgress) {
+                false
+            } else {
+                restoreInProgress = true
+                activeTempOps += 1
+                true
+            }
+        }
+        if (!acquired) {
+            throw SafetyBackupFailedException("Восстановление уже выполняется. Дождитесь завершения текущей операции.")
+        }
+    }
+
+    private fun releaseRestoreProtection(onIoThread: Boolean) {
+        val shouldRecover = synchronized(tempOpsLock) {
+            restoreInProgress = false
+            activeTempOps = (activeTempOps - 1).coerceAtLeast(0)
+            if (activeTempOps == 0 && deferredRecoveryNeeded) {
+                deferredRecoveryNeeded = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldRecover) {
+            if (onIoThread) {
+                runCatching { recoverPendingSafetyBackups() }
+            } else {
+                CoroutineScope(Dispatchers.IO).launch {
+                    runCatching { recoverPendingSafetyBackups() }
+                }
+            }
+        }
+    }
+
+    private fun verifyPendingSafetyBeforeApply(pendingSafety: PendingSafetyBackup) {
+        val sktb = pendingSafety.sktbFile
+        val meta = pendingSafety.metaFile
+        val valid = sktb.isFile &&
+            sktb.length() == pendingSafety.sktbSizeBytes &&
+            meta.isFile &&
+            run {
+                val parsed = parseSafetyMetaFile(meta) ?: return@run false
+                parsed.safetyId == pendingSafety.safetyId &&
+                    parsed.expectedTargetGeneration == pendingSafety.expectedTargetGeneration &&
+                    parsed.sktbSizeBytes == pendingSafety.sktbSizeBytes &&
+                    parsed.sktbSha256 != null &&
+                    parsed.sktbSha256.equals(pendingSafety.sktbSha256, ignoreCase = true) &&
+                    runCatching { computeFileSha256Hex(sktb) }.getOrNull()
+                        ?.equals(pendingSafety.sktbSha256, ignoreCase = true) == true
+            }
+        if (!valid) {
+            // Do NOT touch latest-safety-backup.* or live DB; clean only the broken pending pair.
+            pendingSafety.deleteQuietly()
+            throw SafetyBackupFailedException(
+                "Страховочная копия недоступна или повреждена перед применением. Восстановление остановлено, текущие данные не изменены.",
+            )
         }
     }
 
@@ -1676,6 +1757,8 @@ class FullLedgerBackupService(
 
         private val tempOpsLock = Any()
         private var activeTempOps: Int = 0
+        private var restoreInProgress: Boolean = false
+        private var deferredRecoveryNeeded: Boolean = false
 
         private inline fun <T> withActiveTempOp(block: () -> T): T {
             synchronized(tempOpsLock) {
@@ -1700,7 +1783,7 @@ class FullLedgerBackupService(
 
         fun cleanupOrphanedTempFiles(cacheDir: File): Boolean {
             return synchronized(tempOpsLock) {
-                if (activeTempOps > 0) {
+                if (activeTempOps > 0 || restoreInProgress) {
                     return@synchronized false
                 }
                 val files = runCatching { cacheDir.listFiles() }.getOrNull() ?: return@synchronized true

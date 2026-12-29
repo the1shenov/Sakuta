@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -43,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -450,9 +452,12 @@ private fun ExportSection(
                         color = palette.secondaryText,
                     )
                     Text(
-                        text = "Счетов: ${result.counts.accounts} · Операций: ${result.counts.operations} · Выписок: ${result.counts.importBatches}",
+                        text = "Счетов: ${result.counts.accounts} · Операций: ${result.totals.activeOperationsCount} · Выписок: ${result.counts.importBatches}",
                         style = MaterialTheme.typography.bodyMedium.tabular(),
                         color = palette.secondaryText,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Счетов ${result.counts.accounts}, активных операций ${result.totals.activeOperationsCount}, выписок ${result.counts.importBatches}"
+                        },
                     )
                 }
             }
@@ -614,9 +619,12 @@ private fun RestoreSection(
                         color = palette.primaryText,
                     )
                     Text(
-                        text = "Счетов: ${result.counts.accounts} · Операций: ${result.counts.operations} · Выписок: ${result.counts.importBatches}",
+                        text = "Счетов: ${result.counts.accounts} · Операций: ${result.totals.activeOperationsCount} · Выписок: ${result.counts.importBatches}",
                         style = MaterialTheme.typography.bodyMedium.tabular(),
                         color = palette.secondaryText,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Счетов ${result.counts.accounts}, активных операций ${result.totals.activeOperationsCount}, выписок ${result.counts.importBatches}"
+                        },
                     )
                 }
             }
@@ -684,18 +692,26 @@ private fun SafetyBackupCard(
 
             if (safety.metadataVerified) {
                 Text(
-                    text = "Счетов: ${safety.counts.accounts} · Операций: ${safety.counts.operations} · Остаток: $balanceText",
+                    text = "Счетов: ${safety.counts.accounts} · Операций: ${safety.totals.activeOperationsCount} · Остаток: $balanceText",
                     style = MaterialTheme.typography.bodyMedium.tabular(),
                     color = palette.secondaryText,
                     modifier = Modifier.semantics {
-                        contentDescription = "Счетов ${safety.counts.accounts}, операций ${safety.counts.operations}, остаток $balanceDesc"
+                        contentDescription = "Счетов ${safety.counts.accounts}, активных операций ${safety.totals.activeOperationsCount}, остаток $balanceDesc"
                     },
                 )
             } else {
                 Text(
-                    text = "Метаданные недоступны, но сам файл страховочной копии сохранён.",
+                    text = "Счетов: Нет данных · Операций: Нет данных · Остаток: Нет данных",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.secondaryText,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Метаданные страховочной копии недоступны: нет данных о счетах, операциях и остатке"
+                    },
+                )
+                Text(
+                    text = "Метаданные недоступны, но сам файл страховочной копии сохранён.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.tertiaryText,
                 )
             }
             Text(
@@ -830,8 +846,10 @@ private fun RestorePreviewCard(
                 currentValue = "${current.importBatchesCount}",
                 backupValue = "${backup.importBatchesCount}",
             )
-            PreviewComparisonRow(
-                label = "Итоговый остаток",
+
+            HorizontalDivider(color = palette.divider)
+
+            PreviewBalanceComparisonBlock(
                 currentValue = currentBalanceText,
                 backupValue = backupBalanceText,
                 contentDesc = "Итоговый остаток: сейчас $currentBalanceDesc, в копии $backupBalanceDesc",
@@ -899,6 +917,103 @@ private fun RestorePreviewCard(
                 Text("Отменить предпросмотр", color = palette.secondaryText)
             }
         }
+    }
+}
+
+@Composable
+private fun PreviewBalanceComparisonBlock(
+    currentValue: String,
+    backupValue: String,
+    contentDesc: String,
+) {
+    val palette = LocalSakutaPalette.current
+    val fontScale = LocalDensity.current.fontScale
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) { contentDescription = contentDesc },
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Итоговый остаток",
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.secondaryText,
+        )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val stackVertically = maxWidth < 300.dp ||
+                fontScale >= 1.2f ||
+                currentValue.length > 15 ||
+                backupValue.length > 15
+
+            if (stackVertically) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BalanceComparisonValueCell(
+                        caption = "Сейчас",
+                        value = currentValue,
+                        emphasized = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    BalanceComparisonValueCell(
+                        caption = "В копии",
+                        value = backupValue,
+                        emphasized = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    BalanceComparisonValueCell(
+                        caption = "Сейчас",
+                        value = currentValue,
+                        emphasized = false,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BalanceComparisonValueCell(
+                        caption = "В копии",
+                        value = backupValue,
+                        emphasized = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BalanceComparisonValueCell(
+    caption: String,
+    value: String,
+    emphasized: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalSakutaPalette.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.secondarySurface)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = caption,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (emphasized) palette.primaryText else palette.tertiaryText,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall.tabular(),
+            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (emphasized) palette.primaryText else palette.secondaryText,
+            softWrap = true,
+        )
     }
 }
 
