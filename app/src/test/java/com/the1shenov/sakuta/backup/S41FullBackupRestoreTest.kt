@@ -13,6 +13,7 @@ import com.the1shenov.sakuta.data.DraftStore
 import com.the1shenov.sakuta.data.HomeSection
 import com.the1shenov.sakuta.data.ImportRowSpec
 import com.the1shenov.sakuta.data.LedgerRepository
+import com.the1shenov.sakuta.data.MbankImportService
 import com.the1shenov.sakuta.data.ProbeEntryEntity
 import com.the1shenov.sakuta.data.SakutaDatabase
 import com.the1shenov.sakuta.data.StatementImportCommand
@@ -29,6 +30,10 @@ import com.the1shenov.sakuta.domain.LedgerCalculator
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.domain.ReconciliationStatus
 import com.the1shenov.sakuta.domain.StaleRevisionException
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecCell.Empty
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecCell.Str
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecSheet
 import com.the1shenov.sakuta.ui.BackupViewModel
 import com.the1shenov.sakuta.ui.EditorConflict
 import com.the1shenov.sakuta.ui.OperationEditorViewModel
@@ -1029,6 +1034,68 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun t14MbankImportReplaysIdenticalXlsxAfterRestoreWithoutReceiptOrExtraBatch() = runTest {
+        val source = newInMemoryDb()
+        val target = newInMemoryDb()
+        val cache = newTempCacheDir("statement-transfer-cache-")
+        val safety = newTempCacheDir("statement-transfer-safety-")
+        val password = "synthetic-transfer".toCharArray()
+        val file = File(cache, "statement.sktb")
+        try {
+            LedgerRepository(source).createAccount("open", Account("test", "MBANK", AccountKind.MBANK,
+                openingMinor = 10_000L, openingOn = LocalDate.of(2026, 4, 1)))
+            val sheet = SpecSheet("Выписка", listOf(
+                listOf(Str("Выписка по счёту"), Str("MBANK TEST"), Str("Валюта: KGS")),
+                listOf(Str("Входящий остаток"), Str("100,00")),
+                listOf(Str("Дата"), Str("Получатель/Плательщик"), Str("Дебет"), Str("Кредит"), Str("Операция"), Str("ID")),
+                listOf(Str("02.04.2026"), Str("Тулпар"), Str("17,00"), Empty, Str("Оплата проезда"), Str("000123")),
+                listOf(Str("03.04.2026"), Str("Клиент"), Empty, Str("50,02"), Str("Пополнение"), Str("000124")),
+                listOf(Str("Исходящий остаток"), Str("133,02")),
+            ))
+            val bytes = SyntheticSpreadsheetBuilder.buildXlsx(listOf(sheet))
+            val service = MbankImportService(source)
+            val before = captureFullState(source)
+            val preview = service.preview("test") { bytes.inputStream() }
+            assertEquals(before, captureFullState(source))
+            val selected = preview.rows.mapIndexed { index, line ->
+                val kind = if (index == 0) OperationKind.EXPENSE else OperationKind.INCOME
+                index to line.options.single { it.decision == ImportRowDecision.NEW && it.kind == kind }
+            }.toMap()
+            val imported = service.confirm(preview, selected, true, true) { bytes.inputStream() }
+            assertEquals(2, imported.createdOperationsCount)
+            val expected = captureFullState(source)
+            assertEquals(1, expected.importBatches.size)
+            assertEquals(2, expected.allocations.size)
+            assertEquals(setOf("000123", "000124"), expected.importRows.map { it.bankId }.toSet())
+            val exported = FullLedgerBackupService(appContext(), source, cache, safety)
+                .exportToFile(file, password, fastLimits)
+            assertEquals(13_302L, exported.totals.activeAccountsBalanceMinor)
+
+            val restore = FullLedgerBackupService(appContext(), target, cache, safety)
+            restore.confirmRestore(restore.prepareRestorePreview(file, password, fastLimits), password, fastLimits)
+            assertEquals(expected, captureFullState(target))
+            assertEquals(0, countRows(target, "receipts"))
+            val meta = target.datasetDao().get()!!
+            val restarted = MbankImportService(target)
+            val repeat = restarted.preview("test") { bytes.inputStream() }
+            val summary = repeat.summary(emptyMap())
+            assertEquals(2, summary.duplicates)
+            assertEquals(0, summary.created)
+            assertEquals(0L, summary.deltaMinor)
+            val replay = restarted.confirm(repeat, emptyMap(), true, true) { bytes.inputStream() }
+            assertEquals(0, replay.createdOperationsCount)
+            assertEquals(meta, target.datasetDao().get())
+            assertEquals(expected, captureFullState(target))
+            assertEquals(0, countRows(target, "receipts"))
+        } finally {
+            source.close()
+            target.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+        }
+    }
+
+    @Test
     fun incompleteImportGraphIsRejectedEvenWithMatchingGlobalCountsAndValidEncryption() = runTest {
         val db = newInMemoryDb()
         val cache = newTempCacheDir("import-validation-")
@@ -1586,6 +1653,57 @@ class S41FullBackupRestoreTest {
             liveDb.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun providerCloseFailureAndReadDenialDoNotReportBackupSuccessOrExposeDetails() = runBlocking {
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("saf-error-cache-")
+        val safety = newTempCacheDir("saf-error-safety-")
+        val uri = Uri.parse("content://synthetic/test.sktb")
+        val output = object : ByteArrayOutputStream() {
+            override fun close() {
+                throw IOException("private-provider-detail")
+            }
+        }
+        try {
+            LedgerRepository(db).createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = LocalDate.of(2026, 4, 1)))
+            val before = captureFullState(db)
+            val vm = BackupViewModel(
+                backupService = FullLedgerBackupService(appContext(), db, cache, safety),
+                openOutputStream = { output },
+                openInputStream = { throw SecurityException("private-provider-detail") },
+                resolveDisplayName = { throw SecurityException("private-provider-detail") },
+                deleteDocument = { throw IOException("private-provider-detail") },
+            )
+            vm.onExportPasswordChange("synthetic-close")
+            vm.onExportPasswordConfirmChange("synthetic-close")
+            vm.startExport(uri)
+            val failed = withTimeout(30_000) { vm.state.first { !it.isBusy } }
+            assertTrue(output.size() > 0)
+            assertNull(failed.statusMessage)
+            assertNull(failed.lastExportResult)
+            assertTrue(failed.errorMessage.orEmpty().contains("вручную"))
+            assertFalse(failed.errorMessage.orEmpty().contains("private-provider-detail"))
+            assertTrue(failed.exportPassword.isEmpty() && failed.exportPasswordConfirm.isEmpty())
+            vm.onRestoreFileSelected(uri)
+            vm.onRestorePasswordChange("synthetic-close")
+            vm.startRestorePreview()
+            val denied = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(denied.restorePreview)
+            assertNull(denied.statusMessage)
+            assertNotNull(denied.errorMessage)
+            assertFalse(denied.errorMessage.orEmpty().contains("private-provider-detail"))
+            assertTrue(denied.restorePassword.isEmpty())
+            assertEquals(before, captureFullState(db))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+            Dispatchers.resetMain()
         }
     }
 
