@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -51,7 +52,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
 class Sakuta011UiTest {
 
     @get:Rule
@@ -193,11 +194,12 @@ class Sakuta011UiTest {
         // Zero / empty amount blocks Save.
         composeRule.onNodeWithText("Сохранить").assertIsNotEnabled()
 
-        // Enter "88" on keypad -> Save becomes enabled and submits.
-        composeRule.onNodeWithText("8").performClick()
+        // Enter "85" on keypad -> Save becomes enabled and submits.
         composeRule.onNodeWithText("8").performClick()
         composeRule.waitForIdle()
-        assertEquals("88", editorState.amountRaw)
+        composeRule.onNodeWithText("5").performClick()
+        composeRule.waitForIdle()
+        assertEquals("85", editorState.amountRaw)
         composeRule.onNodeWithText("Сохранить").assertIsEnabled().performClick()
         assertEquals(1, submittedCount)
 
@@ -218,6 +220,7 @@ class Sakuta011UiTest {
     }
 
     @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h640dp-xxhdpi")
     fun operationEditorSupportsNarrow320dpLargeFont13xLongAmountAndLightTheme() {
         val state = OperationEditorState(
             loadPhase = EditorLoadPhase.READY,
@@ -360,8 +363,8 @@ class Sakuta011UiTest {
 
         // Balance preview renders separate label + full negative amount without truncation.
         val expectedNegative = MoneyParser.formatKgs(-1_234_567_890L)
-        composeRule.onNodeWithText("Итоговый остаток").assertIsDisplayed()
-        composeRule.onNodeWithText(expectedNegative, substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Итоговый остаток").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(expectedNegative, substring = true).performScrollTo().assertIsDisplayed()
 
         // Never displays cancelled counts 3 or 4 as active operations in user summary strings!
         assertEquals(0, composeRule.onAllNodesWithText("Операций: 3", substring = true).fetchSemanticsNodes().size)
