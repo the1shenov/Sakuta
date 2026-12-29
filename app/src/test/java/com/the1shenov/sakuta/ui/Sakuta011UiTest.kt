@@ -6,7 +6,17 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import android.graphics.Bitmap
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import org.robolectric.annotation.GraphicsMode
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -70,6 +80,7 @@ class Sakuta011UiTest {
 
     @Test
     fun homeBalanceCardShowsOnlyTransferAndNavPlusHandlesShortAndLongPressExclusively() {
+        var tab = SakutaTab.HOME
         var shortClicks = 0
         var longClicks = 0
         var quickActionKind: OperationKind? = null
@@ -108,7 +119,8 @@ class Sakuta011UiTest {
                     LiquidGlassBottomNavBar(
                         selectedTab = SakutaTab.HOME,
                         showAddButton = true,
-                        onSelectTab = {},
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        onSelectTab = { tab = it },
                         onAddClick = { shortClicks += 1 },
                         onAddLongClick = { longClicks += 1 },
                     )
@@ -125,6 +137,18 @@ class Sakuta011UiTest {
         composeRule.onNodeWithText("Доходы").assertIsDisplayed()
         composeRule.onNodeWithText("Расходы").assertIsDisplayed()
 
+        val nav = bounds("navigation")
+        val plus = composeRule.onNodeWithContentDescription("Добавить операцию").fetchSemanticsNode().boundsInRoot
+        assertTrue(kotlin.math.abs(plus.center.y - nav.center.y) < 2f)
+        assertTrue(plus.top >= nav.top && plus.bottom <= nav.bottom)
+        val transfer = composeRule.onNodeWithText("Перевод").fetchSemanticsNode().boundsInRoot
+        assertTrue(transfer.width < nav.width * 0.65f)
+        assertTrue(kotlin.math.abs(transfer.center.x - nav.center.x) < 2f)
+        composeRule.onNodeWithText("Аналитика").performClick()
+        assertEquals(SakutaTab.ANALYTICS, tab)
+        composeRule.onNodeWithText("Главная").performClick()
+        assertEquals(SakutaTab.HOME, tab)
+
         // Short tap on "+" fires only short click.
         composeRule.onNodeWithContentDescription("Добавить операцию").performClick()
         assertEquals(1, shortClicks)
@@ -136,7 +160,38 @@ class Sakuta011UiTest {
         assertEquals(1, longClicks)
     }
 
+    private fun bounds(tag: String) =
+        composeRule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+
+    private fun checkAmount(raw: String) {
+        val field = bounds("digits")
+        val unit = bounds("currency")
+        val paste = composeRule.onNodeWithContentDescription("Вставить из буфера").fetchSemanticsNode().boundsInRoot
+        val density = composeRule.density.density
+        assertTrue("digits=$field currency=$unit", (unit.left - field.right) / density in 4f..8f)
+        assertTrue((paste.left - unit.right) / density in 12f..16f)
+        assertTrue(field.width > 0 && paste.right <= composeRule.onRoot().fetchSemanticsNode().boundsInRoot.right)
+        if (raw.isNotEmpty()) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            composeRule.onNodeWithTag("digits", useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertEquals(raw, layout.layoutInput.text.text)
+            assertTrue("Last digit is clipped: $raw, $field", layout.getLineRight(0) <= field.width + 1f)
+            assertEquals(1, layout.lineCount)
+        }
+    }
+
+    private fun screenshot(name: String) {
+        val bitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
+        val dir = File("build/reports/tests/testDebugUnitTest/screens").apply { mkdirs() }
+        File(dir, "$name.png").outputStream().use {
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
+    }
+
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun operationEditorRedesignedLayoutValidatesAmountSwitchesTypesAndWorksAcrossSizesAndThemes() {
         var editorState by mutableStateOf(
             OperationEditorState(
@@ -194,6 +249,23 @@ class Sakuta011UiTest {
         // Zero / empty amount blocks Save.
         composeRule.onNodeWithText("Сохранить").assertIsNotEnabled()
 
+        screenshot("expense-0")
+        val keypad = bounds("keypad")
+        val density = composeRule.density.density
+        val keyHeight = (keypad.height - 24 * density) / 4
+        val gap = (keypad.top - bounds("parameters").bottom) / keyHeight
+        assertTrue("Gap in keys: $gap", gap in 0.49f..0.91f)
+        assertTrue((bounds("save").top - keypad.bottom) / density in 24f..28f)
+        val root = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+        assertTrue(kotlin.math.abs(root.center.x - bounds("amountGroup").center.x) < 2f)
+        println("Editor bounds $root group=${bounds("amountGroup")} card=${bounds("parameters")} keypad=$keypad")
+        for (raw in listOf("", "0", "8", "17", "88", "1 234 567,89", "999999999,99", "")) {
+            editorState = editorState.copy(amountRaw = raw)
+            composeRule.waitForIdle()
+            checkAmount(raw)
+            if (raw == "88") screenshot("expense-88")
+        }
+
         // Enter "85" on keypad -> Save becomes enabled and submits.
         composeRule.onNodeWithText("8").performClick()
         composeRule.waitForIdle()
@@ -214,6 +286,15 @@ class Sakuta011UiTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Сохранить").assertIsNotEnabled()
 
+        editorState = editorState.copy(targetAccountId = "acc_cash", feeRaw = "7,333")
+        composeRule.onNodeWithText("Сохранить").assertIsNotEnabled()
+        editorState = editorState.copy(isEditMode = true, editingOperationId = "existing",
+            kind = OperationKind.EXPENSE, amountRaw = "17", feeRaw = "")
+        composeRule.onNodeWithText("Редактирование").assertIsDisplayed()
+        composeRule.onNodeWithText("Возврат").assertIsDisplayed()
+        composeRule.onNodeWithText("Отменить операцию").assertIsDisplayed()
+        checkAmount("17")
+
         // Close button triggers onClose.
         composeRule.onNodeWithContentDescription("Закрыть").performClick()
         assertEquals(1, closedCount)
@@ -222,7 +303,8 @@ class Sakuta011UiTest {
     @Test
     @Config(sdk = [35], qualifiers = "w320dp-h640dp-xxhdpi")
     fun operationEditorSupportsNarrow320dpLargeFont13xLongAmountAndLightTheme() {
-        val state = OperationEditorState(
+        var hidden by mutableStateOf(false)
+        var state by mutableStateOf(OperationEditorState(
             loadPhase = EditorLoadPhase.READY,
             kind = OperationKind.EXPENSE,
             amountRaw = "999999999,99",
@@ -230,7 +312,7 @@ class Sakuta011UiTest {
             occurredOn = today,
             baselineOccurredOn = today,
             note = "Длинный комментарий для проверки переноса строк на узком экране",
-        )
+        ))
 
         composeRule.setContent {
             val baseDensity = LocalDensity.current
@@ -239,6 +321,7 @@ class Sakuta011UiTest {
                     Box(modifier = Modifier.size(320.dp, 640.dp)) {
                         OperationEditorScreen(
                             state = state,
+                            hideBalances = hidden,
                             accounts = sampleAccounts,
                             categories = sampleCategories,
                             today = today,
@@ -266,6 +349,20 @@ class Sakuta011UiTest {
 
         composeRule.onNodeWithContentDescription("Вставить из буфера").assertIsDisplayed()
         composeRule.onNodeWithText("Сохранить").assertIsEnabled()
+        checkAmount(state.amountRaw)
+        state = state.copy(kind = OperationKind.TRANSFER, targetAccountId = "acc_cash")
+        composeRule.onNodeWithText("Комиссия").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("На счёт").performScrollTo().assertIsDisplayed()
+        state = state.copy(kind = OperationKind.EXPENSE, isEditMode = true, editingOperationId = "edit")
+        composeRule.onNodeWithText("Отменить операцию").performScrollTo().assertIsDisplayed()
+        val refund = composeRule.onNodeWithText("Возврат").fetchSemanticsNode().boundsInRoot
+        val cancel = composeRule.onNodeWithText("Отменить операцию").fetchSemanticsNode().boundsInRoot
+        assertTrue(refund.bottom <= cancel.top)
+        hidden = true
+        composeRule.onNodeWithContentDescription("Сумма скрыта").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("digits", useUnmergedTree = true).assertDoesNotExist()
+        assertTrue(composeRule.onAllNodesWithText(state.amountRaw, substring = true,
+            useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
     }
 
     @Test

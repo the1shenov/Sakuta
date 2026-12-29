@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -72,6 +73,7 @@ fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = SakutaRadii.card,
     intensity: GlassIntensity = GlassIntensity.SUBTLE,
+    graphite: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
@@ -117,6 +119,18 @@ fun LiquidGlassSurface(
         )
     } else {
         Modifier
+    }
+
+    if (graphite) {
+        Box(
+            modifier = modifier.then(shadowModifier).clip(shape).graphiteFinish(
+                cornerRadius, palette.isDark,
+                if (palette.isDark) Graphite.cardTop else palette.glassCardTop,
+                if (palette.isDark) Graphite.cardBottom else palette.glassCard,
+            ),
+            content = content,
+        )
+        return
     }
 
     val directionalBrush = Brush.verticalGradient(
@@ -183,12 +197,48 @@ fun LiquidGlassSurface(
     )
 }
 
-/**
- * Lightweight cold-graphite glass surface for keypad keys & compact round buttons:
- * - Softer than card glass, zero per-key blur.
- * - Distinct #1C2430 idle fill and #293444 press state in dark mode (adapted for light mode).
- * - Crisp 0.7dp edge + delicate top glint + tactile haptic click respecting system animator scale.
- */
+private fun Modifier.graphiteFinish(
+    radius: Dp,
+    dark: Boolean,
+    top: Color,
+    bottom: Color,
+    key: Boolean = false,
+) = drawWithCache {
+    val stroke = (if (key) 0.7.dp else 0.9.dp).toPx()
+    val r = radius.toPx().coerceAtMost(size.minDimension / 2f)
+    val strength = if (key) 0.72f else 1f
+    val edge = if (dark) Graphite.glint else Color(0xFF465365)
+    val shine = if (dark) Graphite.glint else Color.White
+    val fill = Brush.verticalGradient(listOf(top, bottom))
+    val glint = Brush.radialGradient(
+        listOf(shine.copy(alpha = if (dark) 0.15f * strength else 0.85f), Color.Transparent),
+        center = Offset(r, 0f), radius = r + 24.dp.toPx(),
+    )
+    val reflection = Brush.radialGradient(
+        listOf(shine.copy(alpha = if (dark) 0.07f * strength else 0.6f), Color.Transparent),
+        center = Offset(size.width - r, size.height), radius = r + 36.dp.toPx(),
+    )
+    val rim = Brush.linearGradient(
+        0f to edge.copy(alpha = if (dark) 0.82f * strength else 0.18f),
+        0.19f to edge.copy(alpha = 0.23f * strength),
+        0.57f to edge.copy(alpha = 0.09f),
+        0.87f to edge.copy(alpha = 0.14f),
+        1f to edge.copy(alpha = if (dark) 0.46f * strength else 0.26f),
+        end = Offset(size.width, size.height),
+    )
+    onDrawWithContent {
+        drawRect(fill)
+        drawRect(glint)
+        drawRect(reflection)
+        drawContent()
+        if (size.minDimension > stroke) {
+            drawRoundRect(rim, topLeft = Offset(stroke / 2, stroke / 2),
+                size = Size(size.width - stroke, size.height - stroke),
+                cornerRadius = CornerRadius((r - stroke / 2).coerceAtLeast(0f)), style = Stroke(stroke))
+        }
+    }
+}
+
 @Composable
 fun LiquidGlassKeySurface(
     onClick: () -> Unit,
@@ -206,7 +256,11 @@ fun LiquidGlassKeySurface(
     val hapticFeedback = LocalHapticFeedback.current
     val shape = RoundedCornerShape(cornerRadius)
 
-    val targetFill = if (isPressed && enabled) palette.glassKeyPressed else palette.glassKey
+    val targetFill = when {
+        isPressed && enabled -> if (palette.isDark) Graphite.pressed else palette.glassKeyPressed
+        palette.isDark -> Graphite.keyBottom
+        else -> palette.glassKey
+    }
     val bgColor by animateColorAsState(
         targetValue = targetFill,
         animationSpec = if (animationsEnabled) tween(90) else androidx.compose.animation.core.snap(),
@@ -225,28 +279,11 @@ fun LiquidGlassKeySurface(
                 scaleY = scale
             }
             .clip(shape)
-            .background(bgColor)
-            .drawWithContent {
-                drawContent()
-                val radiusPx = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
-                val strokePx = 0.75.dp.toPx()
-                val rimTint = if (palette.isDark) Color(0xFFDCE7F8) else Color(0xFF151B24)
-                val topAlpha = if (palette.isDark) (if (isPressed) 0.22f else 0.13f) else 0.10f
-                val bottomAlpha = if (palette.isDark) 0.05f else 0.14f
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0f to rimTint.copy(alpha = topAlpha),
-                        1f to rimTint.copy(alpha = bottomAlpha),
-                    ),
-                    topLeft = Offset(strokePx / 2f, strokePx / 2f),
-                    size = Size(size.width - strokePx, size.height - strokePx),
-                    cornerRadius = CornerRadius(
-                        (radiusPx - strokePx / 2f).coerceAtLeast(0f),
-                        (radiusPx - strokePx / 2f).coerceAtLeast(0f),
-                    ),
-                    style = Stroke(width = strokePx),
-                )
-            }
+            .graphiteFinish(
+                cornerRadius, palette.isDark,
+                if (palette.isDark) Graphite.keyTop else palette.glassCardTop,
+                bgColor, key = true,
+            )
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,

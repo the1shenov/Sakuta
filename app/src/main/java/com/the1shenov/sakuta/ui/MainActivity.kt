@@ -54,7 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -580,9 +580,8 @@ internal fun LiquidGlassBottomNavBar(
         contentAlignment = Alignment.BottomCenter,
     ) {
         LiquidGlassSurface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
+            modifier = Modifier.fillMaxWidth().testTag("navigation"),
+            graphite = true,
             cornerRadius = SakutaRadii.navCapsule,
             intensity = GlassIntensity.PROMINENT,
         ) {
@@ -631,7 +630,7 @@ internal fun LiquidGlassBottomNavBar(
                         modifier = Modifier.weight(1f),
                     )
 
-                    // Dedicated center spacer so tab touch targets never overlap the elevated "+" button.
+                    // Dedicated slot for the "+" button.
                     Spacer(modifier = Modifier.weight(1f).height(52.dp))
 
                     NavSlotItem(
@@ -652,18 +651,11 @@ internal fun LiquidGlassBottomNavBar(
             }
         }
 
-        // Centered elevated 58dp white "+" button with crisp black plus icon.
         if (showAddButton) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .size(58.dp)
-                    .shadow(
-                        elevation = 10.dp,
-                        shape = CircleShape,
-                        ambientColor = Color.Black.copy(alpha = 0.60f),
-                        spotColor = Color.Black.copy(alpha = 0.70f),
-                    )
+                    .align(Alignment.Center)
+                    .size(52.dp)
                     .clip(CircleShape)
                     .background(palette.primaryAccent)
                     .semantics { contentDescription = "Добавить операцию" }

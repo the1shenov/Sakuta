@@ -80,6 +80,16 @@ data class SakutaPalette(
     val divider: Color,
 )
 
+// Opt-in surfaces for Home, the operation editor and bottom navigation.
+internal object Graphite {
+    val cardTop = Color(0xFF181E25)
+    val cardBottom = Color(0xFF101419)
+    val keyTop = Color(0xFF202731)
+    val keyBottom = Color(0xFF171D24)
+    val pressed = Color(0xFF343C46)
+    val glint = Color(0xFFE0F0FF)
+}
+
 val DarkSakutaPalette = SakutaPalette(
     isDark = true,
     background = Color(0xFF000000),

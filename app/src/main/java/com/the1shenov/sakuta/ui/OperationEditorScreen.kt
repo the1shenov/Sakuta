@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -223,8 +225,10 @@ fun OperationEditorScreen(
         parsed is AmountParseResult.Valid && parsed.minorUnits > 0L && state.liveAmountError == null
     }
 
+    val invalidFee = !state.isEditMode && state.kind == OperationKind.TRANSFER && state.feeRaw.isNotBlank() &&
+        AmountInputEditor.validateForSubmit(state.feeRaw, allowZero = true) is AmountParseResult.Invalid
     val saveBlocked = !state.isReady ||
-        state.isSaving ||
+        state.isSaving || state.savedOperationId != null || invalidFee || state.accountId == null ||
         state.pendingDraftConflict != null ||
         noAccountsAvailable ||
         insufficientAccountsForTransfer ||
@@ -269,24 +273,12 @@ fun OperationEditorScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        val availableWidth = maxWidth
-        val compactHeight = maxHeight < 700.dp || density.fontScale >= 1.25f
-        val veryCompactHeight = maxHeight < 600.dp || density.fontScale >= 1.3f
-        val keyHeight: Dp = when {
-            veryCompactHeight -> 48.dp
-            compactHeight -> 50.dp
-            else -> 54.dp
+        val keyHeight = when {
+            maxHeight < 670.dp -> 48.dp
+            maxHeight < 760.dp -> 50.dp
+            else -> 54.dp + ((maxHeight - 820.dp) / 10f).coerceIn(0.dp, 6.dp)
         }
-        val keypadToSaveGap: Dp = when {
-            veryCompactHeight -> 12.dp
-            compactHeight -> 18.dp
-            else -> 26.dp
-        }
-        val amountVerticalPadding: Dp = when {
-            veryCompactHeight -> 8.dp
-            compactHeight -> 14.dp
-            else -> 22.dp
-        }
+        val keypadToSaveGap = if (maxHeight < 700.dp) 24.dp else 26.dp
         val scrollState = rememberScrollState()
 
         Column(
@@ -325,6 +317,7 @@ fun OperationEditorScreen(
                     )
                 } else {
                     LiquidGlassSurface(
+                        graphite = true,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp),
@@ -357,19 +350,22 @@ fun OperationEditorScreen(
                 }
             }
 
-            // Main adaptive area: scrolls cleanly on short screens / large font scales.
-            Column(
+            EditorMiddle(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(scrollState),
-                verticalArrangement = Arrangement.SpaceBetween,
+                keyHeight = keyHeight,
+                ordinary = !state.isEditMode && state.kind != OperationKind.TRANSFER &&
+                    !hideKeypadForTextInput && state.conflict == null && state.error == null &&
+                    state.liveAmountError == null && !noAccountsAvailable,
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     // Conflict banner if present
                     state.conflict?.let { conflict ->
                         Spacer(modifier = Modifier.height(6.dp))
                         LiquidGlassSurface(
+                            graphite = true,
                             modifier = Modifier.fillMaxWidth(),
                             cornerRadius = SakutaRadii.card,
                             intensity = GlassIntensity.MODERATE,
@@ -398,138 +394,31 @@ fun OperationEditorScreen(
                         }
                     }
 
-                    // Centered Amount Hero + right round Clipboard icon button (no text paste button).
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = amountVerticalPadding),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val signPrefix = when (state.kind) {
-                            OperationKind.EXPENSE, OperationKind.FEE -> "− "
-                            OperationKind.INCOME, OperationKind.REFUND -> "+ "
-                            OperationKind.TRANSFER -> ""
-                        }
-                        val amountFontSize = if (amountFieldValue.text.length > 10) 30.sp else 36.sp
-                        val amountLineHeight = if (amountFieldValue.text.length > 10) 36.sp else 42.sp
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            // Symmetric left spacer keeps amount optically centered on normal widths.
-                            if (availableWidth >= 340.dp) {
-                                Spacer(modifier = Modifier.width(48.dp))
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 4.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.Bottom,
-                            ) {
-                                if (amountMasked) {
-                                    Text(
-                                        text = SakutaFormatters.MASKED_AMOUNT,
-                                        style = MaterialTheme.typography.headlineLarge
-                                            .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
-                                            .tabular(),
-                                        color = palette.primaryText,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.semantics { contentDescription = "Сумма скрыта" },
-                                    )
-                                } else {
-                                    if (signPrefix.isNotEmpty() && amountFieldValue.text.isNotEmpty()) {
-                                        Text(
-                                            text = signPrefix,
-                                            style = MaterialTheme.typography.headlineLarge
-                                                .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
-                                                .tabular(),
-                                            color = palette.primaryText,
-                                        )
-                                    }
-                                    // Suppress platform IME while keeping native cursor, selection, and copy/paste.
-                                    InterceptPlatformTextInput(
-                                        interceptor = { _, _ -> awaitCancellation() },
-                                    ) {
-                                        BasicTextField(
-                                            value = amountFieldValue,
-                                            onValueChange = { incoming ->
-                                                amountFieldValue = incoming
-                                                if (incoming.text != state.amountRaw) {
-                                                    onAmountChange(incoming.text)
-                                                }
-                                            },
-                                            singleLine = true,
-                                            textStyle = MaterialTheme.typography.headlineLarge
-                                                .copy(
-                                                    fontSize = amountFontSize,
-                                                    lineHeight = amountLineHeight,
-                                                    color = palette.primaryText,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                                .tabular(),
-                                            cursorBrush = SolidColor(palette.primaryText),
-                                            modifier = Modifier
-                                                .width(IntrinsicSize.Min)
-                                                .widthIn(min = 76.dp, max = 210.dp)
-                                                .semantics { contentDescription = "Сумма операции в сомах" },
-                                            decorationBox = { innerTextField ->
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    if (amountFieldValue.text.isEmpty()) {
-                                                        Text(
-                                                            text = "0",
-                                                            style = MaterialTheme.typography.headlineLarge
-                                                                .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
-                                                                .tabular(),
-                                                            color = palette.tertiaryText,
-                                                            textAlign = TextAlign.Center,
-                                                        )
-                                                    }
-                                                    innerTextField()
-                                                }
-                                            },
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "сом",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = palette.secondaryText,
-                                    modifier = Modifier.padding(bottom = 4.dp),
-                                )
-                            }
-
-                            if (!amountMasked) {
-                                LiquidGlassKeySurface(
-                                    onClick = applyExplicitPaste,
-                                    cornerRadius = 24.dp,
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .semantics { contentDescription = "Вставить из буфера" },
-                                ) {
-                                    Icon(
-                                        imageVector = SakutaIcons.Clipboard,
-                                        contentDescription = null,
-                                        tint = palette.secondaryText,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.width(48.dp))
-                            }
-                        }
-
+                        EditorAmount(
+                            value = amountFieldValue,
+                            kind = state.kind,
+                            masked = amountMasked,
+                            onChange = { incoming ->
+                                amountFieldValue = incoming
+                                if (incoming.text != state.amountRaw) onAmountChange(incoming.text)
+                            },
+                            onPaste = applyExplicitPaste,
+                        )
                         if (amountMasked) {
                             TextButton(onClick = { revealMaskedEditAmount = true }) {
                                 Text("Показать и изменить сумму", color = palette.primaryText)
                             }
                         }
 
-                        val displayedError = state.error ?: state.liveAmountError ?: when {
+                        val displayedError = if (amountMasked) {
+                            if (state.error != null) "Не удалось сохранить изменения" else null
+                        } else state.error ?: state.liveAmountError ?: when {
+                            invalidFee -> "Проверьте сумму комиссии."
                             noAccountsAvailable -> "Нет доступных активных счетов."
                             insufficientAccountsForTransfer -> "Для перевода нужно минимум два активных счёта."
                             else -> null
@@ -546,25 +435,27 @@ fun OperationEditorScreen(
                         }
                     }
 
-                    // Unified cold-graphite Liquid Glass parameter card (radius 24dp).
+                }
+                Column(Modifier.fillMaxWidth()) {
                     LiquidGlassSurface(
-                        modifier = Modifier.fillMaxWidth(),
+                        graphite = true,
+                        modifier = Modifier.fillMaxWidth().testTag("parameters"),
                         cornerRadius = 24.dp,
                         intensity = GlassIntensity.SUBTLE,
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                             EditorParameterRow(
                                 icon = SakutaIcons.Wallet,
                                 label = if (state.kind == OperationKind.TRANSFER) "Со счёта" else "Счёт",
                                 value = selectedAccountName,
                                 enabled = !state.isEditMode && accounts.isNotEmpty(),
-                                showChevron = !state.isEditMode,
+                                showChevron = !state.isEditMode && accounts.isNotEmpty(),
                                 onClick = { activeSheet = EditorSheetKind.ACCOUNT },
                             )
 
                             if (!state.isEditMode && state.kind == OperationKind.TRANSFER) {
                                 HorizontalDivider(
-                                    color = palette.divider,
+                                    color = palette.secondaryText.copy(alpha = 0.34f),
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                                 EditorParameterRow(
@@ -572,14 +463,14 @@ fun OperationEditorScreen(
                                     label = "На счёт",
                                     value = selectedTargetAccountName,
                                     enabled = accounts.size >= 2,
-                                    showChevron = true,
+                                    showChevron = accounts.size >= 2,
                                     onClick = { activeSheet = EditorSheetKind.TARGET_ACCOUNT },
                                 )
                             }
 
                             if (state.kind != OperationKind.TRANSFER && state.kind != OperationKind.REFUND) {
                                 HorizontalDivider(
-                                    color = palette.divider,
+                                    color = palette.secondaryText.copy(alpha = 0.34f),
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                                 EditorParameterRow(
@@ -593,7 +484,7 @@ fun OperationEditorScreen(
                             }
 
                             HorizontalDivider(
-                                color = palette.divider,
+                                color = palette.secondaryText.copy(alpha = 0.34f),
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                             EditorParameterRow(
@@ -606,7 +497,7 @@ fun OperationEditorScreen(
                             )
 
                             HorizontalDivider(
-                                color = palette.divider,
+                                color = palette.secondaryText.copy(alpha = 0.34f),
                                 modifier = Modifier.padding(horizontal = 16.dp),
                             )
                             EditorParameterRow(
@@ -621,7 +512,7 @@ fun OperationEditorScreen(
 
                             if (!state.isEditMode && state.kind == OperationKind.TRANSFER) {
                                 HorizontalDivider(
-                                    color = palette.divider,
+                                    color = palette.secondaryText.copy(alpha = 0.34f),
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                                 EditorParameterRow(
@@ -640,69 +531,50 @@ fun OperationEditorScreen(
                     // Edit-mode actions (Refund / Cancel) remain explicitly accessible.
                     if (state.isEditMode && state.editingOperationId != null) {
                         Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (state.kind == OperationKind.EXPENSE) {
-                                OutlinedButton(
-                                    onClick = { showRefundDialog = true },
-                                    shape = RoundedCornerShape(18.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp),
-                                ) {
-                                    Text("Возврат", color = palette.primaryText)
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = onCancelOperation,
-                                enabled = !state.isSaving && state.conflict !is EditorConflict.GenerationMismatch,
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp),
-                            ) {
-                                Text("Отменить", color = palette.primaryText)
-                            }
-                        }
+                        EditorActions(
+                            refund = state.kind == OperationKind.EXPENSE,
+                            enabled = !state.isSaving && state.conflict !is EditorConflict.GenerationMismatch,
+                            onRefund = { showRefundDialog = true },
+                            onCancel = onCancelOperation,
+                        )
                     }
                 }
+            }
 
-                // Bottom-anchored numeric keypad + Save button with clear 24–28dp separation on standard screens.
-                Column(
+            // Bottom-anchored numeric keypad + Save button with clear 24–28dp separation on standard screens.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+            ) {
+                if (!hideKeypadForTextInput) {
+                    MonochromeNumericKeypad(
+                        keyHeight = keyHeight,
+                        onKeyPress = applyKeypadKey,
+                    )
+                    Spacer(modifier = Modifier.height(keypadToSaveGap))
+                }
+
+                Button(
+                    onClick = onSubmit,
+                    enabled = !saveBlocked,
+                    shape = RoundedCornerShape(27.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primaryAccent,
+                        contentColor = palette.onPrimaryAccent,
+                        disabledContainerColor = palette.glassKey,
+                        disabledContentColor = palette.tertiaryText,
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 14.dp, bottom = 10.dp),
+                        .testTag("save")
+                        .heightIn(min = 54.dp),
                 ) {
-                    if (!hideKeypadForTextInput) {
-                        MonochromeNumericKeypad(
-                            keyHeight = keyHeight,
-                            onKeyPress = applyKeypadKey,
-                        )
-                        Spacer(modifier = Modifier.height(keypadToSaveGap))
-                    }
-
-                    Button(
-                        onClick = onSubmit,
-                        enabled = !saveBlocked,
-                        shape = RoundedCornerShape(27.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.primaryAccent,
-                            contentColor = palette.onPrimaryAccent,
-                            disabledContainerColor = palette.glassKey,
-                            disabledContentColor = palette.tertiaryText,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 54.dp),
-                    ) {
-                        Text(
-                            text = if (state.isSaving) "Сохранение…" else "Сохранить",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
+                    Text(
+                        text = if (state.isSaving) "Сохранение…" else "Сохранить",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }
@@ -996,6 +868,149 @@ fun OperationEditorScreen(
     }
 }
 
+// verticalScroll preserves the viewport minimum and lets the two children grow past it.
+// Measure the actual rows (including error text and actions) before allocating any free space.
+@Composable
+private fun EditorMiddle(
+    modifier: Modifier,
+    keyHeight: Dp,
+    ordinary: Boolean,
+    content: @Composable () -> Unit,
+) {
+    Layout(content = content, modifier = modifier) { children, constraints ->
+        val loose = constraints.copy(minHeight = 0)
+        val amount = children[0].measure(loose)
+        val parameters = children[1].measure(loose)
+        val spacing = 8.dp.roundToPx()
+        val natural = amount.height + parameters.height + spacing * 3
+        val height = maxOf(natural, constraints.minHeight)
+        val extra = height - natural
+        val footer = if (ordinary) (keyHeight * 0.73f).roundToPx() else 18.dp.roundToPx()
+        val bottom = spacing + minOf(footer - spacing, extra / 3)
+        val aroundAmount = height - amount.height - parameters.height - bottom
+        val top = if (ordinary) aroundAmount / 2 else aroundAmount * 2 / 5
+        layout(constraints.maxWidth, height) {
+            amount.placeRelative(0, top)
+            parameters.placeRelative(0, height - bottom - parameters.height)
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun EditorAmount(
+    value: TextFieldValue,
+    kind: OperationKind,
+    masked: Boolean,
+    onChange: (TextFieldValue) -> Unit,
+    onPaste: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    if (masked) {
+        Text(SakutaFormatters.MASKED_AMOUNT, style = MaterialTheme.typography.headlineLarge,
+            color = palette.primaryText, modifier = Modifier.semantics { contentDescription = "Сумма скрыта" })
+        return
+    }
+    val sign = when (kind) {
+        OperationKind.EXPENSE, OperationKind.FEE -> "−"
+        OperationKind.INCOME, OperationKind.REFUND -> "+"
+        OperationKind.TRANSFER -> ""
+    }
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val digits = MaterialTheme.typography.headlineLarge.tabular().copy(color = palette.primaryText)
+    val currency = MaterialTheme.typography.headlineSmall.copy(color = palette.primaryText)
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        // Budget the full cluster, including the caret. Only the native single-line field
+        // may scroll when even the smallest style cannot display the entire input.
+        val budget = constraints.maxWidth - with(density) { 68.dp.roundToPx() }
+        fun digitStyle(size: Int) = digits.copy(fontSize = size.sp, lineHeight = (size + 8).sp)
+        fun unitStyle(size: Int) = currency.copy(fontSize = (size / 2).coerceAtLeast(15).sp)
+        val text = value.text.ifEmpty { "0" }
+        val caret = with(density) { 2.dp.roundToPx() }
+        val (size, width) = remember(budget, text, sign, measurer, digits, currency, density) {
+            var selected = 14
+            var field = 0
+            var low = 14
+            var high = 50
+            while (low <= high) {
+                val candidate = (low + high) / 2
+                val style = digitStyle(candidate)
+                val prefix = if (sign.isEmpty()) 0 else measurer.measure(sign, style, softWrap = false).size.width
+                val suffix = measurer.measure("сом", unitStyle(candidate), softWrap = false).size.width
+                val required = measurer.measure(text, style, softWrap = false).size.width + caret
+                val room = (budget - prefix - suffix).coerceAtLeast(1)
+                if (required <= room || candidate == 14) {
+                    selected = candidate
+                    field = minOf(room, required)
+                    low = candidate + 1
+                } else high = candidate - 1
+            }
+            selected to with(density) { field.toDp() }
+        }
+        val style = digitStyle(size)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("amountGroup")) {
+            if (sign.isNotEmpty()) Text(sign, style = style, modifier = Modifier.alignByBaseline())
+            InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = onChange,
+                    singleLine = true,
+                    textStyle = style,
+                    cursorBrush = SolidColor(palette.primaryText),
+                    modifier = Modifier.width(width).alignByBaseline().testTag("digits")
+                        .semantics { contentDescription = "Сумма операции в сомах" },
+                    decorationBox = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (value.text.isEmpty()) Text("0", style = style)
+                            inner()
+                        }
+                    },
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Text("сом", style = unitStyle(size), maxLines = 1,
+                modifier = Modifier.alignByBaseline().testTag("currency"))
+            Spacer(Modifier.width(14.dp))
+            LiquidGlassKeySurface(
+                onClick = onPaste,
+                cornerRadius = 24.dp,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Вставить из буфера" },
+            ) {
+                Icon(SakutaIcons.Clipboard, contentDescription = null, tint = palette.primaryText,
+                    modifier = Modifier.size(26.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorActions(refund: Boolean, enabled: Boolean, onRefund: () -> Unit, onCancel: () -> Unit) {
+    val label = MaterialTheme.typography.labelLarge
+    val measure = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val action: @Composable (String, Modifier, () -> Unit) -> Unit = { text, modifier, click ->
+        OutlinedButton(onClick = click, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(18.dp)) { Text(text, style = label) }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cancel = "Отменить операцию"
+        val required = with(density) { measure.measure(cancel, label).size.width.toDp() } + 32.dp
+        if (refund && maxWidth >= required * 2 + 8.dp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                action("Возврат", Modifier.weight(1f), onRefund)
+                action(cancel, Modifier.weight(1f), onCancel)
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (refund) action("Возврат", Modifier.fillMaxWidth(), onRefund)
+                action(cancel, Modifier.fillMaxWidth(), onCancel)
+            }
+        }
+    }
+}
+
 @Composable
 private fun EditorKindSegmentedCapsule(
     selected: OperationKind,
@@ -1004,6 +1019,7 @@ private fun EditorKindSegmentedCapsule(
 ) {
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
+        graphite = true,
         modifier = modifier,
         cornerRadius = 24.dp,
         intensity = GlassIntensity.SUBTLE,
@@ -1057,7 +1073,7 @@ private fun EditorParameterRow(
     val fontScale = LocalDensity.current.fontScale
     val rowModifier = Modifier
         .fillMaxWidth()
-        .heightIn(min = 50.dp)
+        .heightIn(min = 54.dp)
         .then(
             if (enabled) {
                 Modifier.pressScaleClickable(scaleOnPress = 0.985f) { onClick() }
@@ -1065,7 +1081,7 @@ private fun EditorParameterRow(
                 Modifier
             },
         )
-        .padding(horizontal = 16.dp, vertical = 12.dp)
+        .padding(horizontal = 16.dp, vertical = 10.dp)
         .semantics(mergeDescendants = true) {
             contentDescription = "$label: $value"
         }
@@ -1082,8 +1098,8 @@ private fun EditorParameterRow(
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = palette.secondaryText,
-                    modifier = Modifier.size(18.dp),
+                    tint = palette.primaryText,
+                    modifier = Modifier.size(26.dp),
                 )
                 Text(
                     text = label,
@@ -1095,8 +1111,8 @@ private fun EditorParameterRow(
                     Icon(
                         imageVector = SakutaIcons.ChevronRight,
                         contentDescription = null,
-                        tint = palette.tertiaryText,
-                        modifier = Modifier.size(16.dp),
+                        tint = palette.secondaryText,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
             }
@@ -1104,8 +1120,8 @@ private fun EditorParameterRow(
                 text = value,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
-                color = if (valueMuted) palette.tertiaryText else palette.primaryText,
-                modifier = Modifier.padding(start = 28.dp),
+                color = if (valueMuted) palette.secondaryText else palette.primaryText,
+                modifier = Modifier.padding(start = 36.dp),
             )
         }
     } else {
@@ -1117,8 +1133,8 @@ private fun EditorParameterRow(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = palette.secondaryText,
-                modifier = Modifier.size(18.dp),
+                tint = palette.primaryText,
+                modifier = Modifier.size(26.dp),
             )
             Text(
                 text = label,
@@ -1126,12 +1142,11 @@ private fun EditorParameterRow(
                 color = palette.secondaryText,
                 maxLines = 1,
             )
-            Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = value,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
-                color = if (valueMuted) palette.tertiaryText else palette.primaryText,
+                color = if (valueMuted) palette.secondaryText else palette.primaryText,
                 textAlign = TextAlign.End,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1141,8 +1156,8 @@ private fun EditorParameterRow(
                 Icon(
                     imageVector = SakutaIcons.ChevronRight,
                     contentDescription = null,
-                    tint = palette.tertiaryText,
-                    modifier = Modifier.size(16.dp),
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(19.dp),
                 )
             }
         }
@@ -1377,7 +1392,7 @@ private fun MonochromeNumericKeypad(
         listOf("7", "8", "9"),
         listOf(",", "0", "⌫"),
     )
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.testTag("keypad"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1396,13 +1411,13 @@ private fun MonochromeNumericKeypad(
                                 imageVector = SakutaIcons.Backspace,
                                 contentDescription = "Удалить символ",
                                 tint = palette.primaryText,
-                                modifier = Modifier.size(21.dp),
+                                modifier = Modifier.size(27.dp),
                             )
                         } else {
                             Text(
                                 text = key,
-                                style = MaterialTheme.typography.titleLarge.tabular(),
-                                fontWeight = FontWeight.Medium,
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 26.sp, lineHeight = 30.sp).tabular(),
+                                fontWeight = FontWeight.SemiBold,
                                 color = palette.primaryText,
                             )
                         }

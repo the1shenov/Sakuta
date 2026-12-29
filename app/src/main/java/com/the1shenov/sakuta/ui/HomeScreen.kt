@@ -339,62 +339,22 @@ private fun IosHeroBalanceCard(
                 }
             }
 
-            // Compact action slot designed to hold Transfer now and [Transfer | Import] in S4.2.
-            HeroBalanceActionRow(
-                actions = listOf(
-                    HeroActionSpec(
-                        icon = SakutaIcons.Transfer,
-                        label = "Перевод",
-                        onClick = onQuickTransfer,
-                    ),
-                ),
-            )
-        }
-    }
-}
-
-private data class HeroActionSpec(
-    val icon: androidx.compose.ui.graphics.vector.ImageVector,
-    val label: String,
-    val onClick: () -> Unit,
-)
-
-@Composable
-private fun HeroBalanceActionRow(
-    actions: List<HeroActionSpec>,
-) {
-    val palette = LocalSakutaPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        actions.forEach { action ->
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(palette.balanceCardText)
-                    .pressScaleClickable(scaleOnPress = 0.97f) { action.onClick() }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = action.icon,
-                    contentDescription = null,
-                    tint = palette.balanceCard,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = action.label,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.balanceCard,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.balanceCardText)
+                        .pressScaleClickable(scaleOnPress = 0.97f) { onQuickTransfer() }
+                        .padding(horizontal = 32.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(SakutaIcons.Transfer, contentDescription = null,
+                        tint = palette.balanceCard, modifier = Modifier.size(21.dp))
+                    Text("Перевод", style = MaterialTheme.typography.titleMedium,
+                        color = palette.balanceCard)
+                }
             }
         }
     }
@@ -434,6 +394,7 @@ private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
     val rec = summary.latestReconciliation ?: return
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
@@ -486,6 +447,7 @@ private fun MonthSummaryCard(
     val masked = SakutaFormatters.MASKED_AMOUNT
 
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
@@ -729,6 +691,7 @@ private fun RecentOperationsCard(
 ) {
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,

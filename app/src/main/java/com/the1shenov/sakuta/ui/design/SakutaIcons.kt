@@ -606,6 +606,12 @@ object SakutaIcons {
                 verticalLineTo(7f)
                 moveTo(4.5f, 10.5f)
                 horizontalLineTo(19.5f)
+                for (y in listOf(13.5f, 16.5f)) {
+                    for (x in listOf(8.5f, 12f, 15.5f)) {
+                        moveTo(x, y)
+                        lineTo(x + 0.1f, y)
+                    }
+                }
             }
         }
     }
@@ -626,6 +632,10 @@ object SakutaIcons {
                 verticalLineTo(7f)
                 arcTo(1.5f, 1.5f, 0f, false, true, 5.5f, 5.5f)
                 close()
+                for (x in listOf(8.5f, 12f, 15.5f)) {
+                    moveTo(x, 11f)
+                    lineTo(x + 0.1f, 11f)
+                }
             }
         }
     }
