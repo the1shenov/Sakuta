@@ -1,5 +1,8 @@
 package com.the1shenov.sakuta.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.the1shenov.sakuta.SakutaApp
+import com.the1shenov.sakuta.data.MbankImportService
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.ui.design.GlassIntensity
 import com.the1shenov.sakuta.ui.design.LiquidGlassSurface
@@ -82,6 +86,12 @@ private enum class OverlayRoute {
     EDITOR,
     SETTINGS,
     BACKUP,
+    IMPORT,
+}
+
+private class LocalStatementPicker : ActivityResultContracts.OpenDocument() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        super.createIntent(context, input).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
 }
 
 class MainActivity : ComponentActivity() {
@@ -110,6 +120,9 @@ class MainActivity : ComponentActivity() {
             val backupVm: BackupViewModel = viewModel(
                 factory = BackupViewModel.factory(app.backupService, app.contentResolver),
             )
+            val importVm: ImportViewModel = viewModel(
+                factory = remember(app) { ImportViewModel.factory(MbankImportService(app.database), app.contentResolver) },
+            )
             val state by mainVm.uiState.collectAsStateWithLifecycle()
             val editorState by editorVm.state.collectAsStateWithLifecycle()
             val backupState by backupVm.state.collectAsStateWithLifecycle()
@@ -123,6 +136,7 @@ class MainActivity : ComponentActivity() {
                     mainVm = mainVm,
                     editorVm = editorVm,
                     backupVm = backupVm,
+                    importVm = importVm,
                 )
             }
         }
@@ -138,6 +152,7 @@ private fun SakutaRoot(
     mainVm: SakutaViewModel,
     editorVm: OperationEditorViewModel,
     backupVm: BackupViewModel,
+    importVm: ImportViewModel,
 ) {
     val palette = LocalSakutaPalette.current
     var overlay by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
@@ -168,6 +183,13 @@ private fun SakutaRoot(
         }
     }
 
+    val openStatement = rememberLauncherForActivityResult(remember { LocalStatementPicker() }) { uri ->
+        if (uri != null && overlay == OverlayRoute.IMPORT) importVm.read(uri)
+    }
+    val backFromImport: () -> Unit = {
+        if (importVm.back()) overlay = OverlayRoute.NONE
+    }
+
     val openNewOperation: (OperationKind) -> Unit = { initialKind ->
         val defaultAcc = state.resolveDefaultAccountIdForNewOperation()
         editorVm.openNew(defaultAcc, initialKind)
@@ -190,6 +212,7 @@ private fun SakutaRoot(
         when (overlay) {
             OverlayRoute.EDITOR -> closeEditorExplicitly()
             OverlayRoute.BACKUP -> closeBackupScreen()
+            OverlayRoute.IMPORT -> backFromImport()
             OverlayRoute.SETTINGS -> overlay = OverlayRoute.NONE
             OverlayRoute.NONE -> Unit
         }
@@ -258,6 +281,31 @@ private fun SakutaRoot(
                     exportSafetyBackupLauncher.launch(backupVm.defaultSafetyExportFileName())
                 },
                 onDeleteSafetyBackup = backupVm::deleteLatestSafetyBackup,
+            )
+        }
+
+        OverlayRoute.IMPORT -> {
+            val importState by importVm.state.collectAsStateWithLifecycle()
+            ImportScreen(
+                state = importState,
+                ledger = state.snapshot,
+                hideBalances = state.hideBalances,
+                onBack = backFromImport,
+                onSelectAccount = importVm::selectAccount,
+                onPickFile = {
+                    try {
+                        // A provider may assign any MIME type to an XLS file.
+                        openStatement.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        importVm.pickerUnavailable()
+                    } catch (_: SecurityException) {
+                        importVm.pickerUnavailable()
+                    }
+                },
+                onChoose = importVm::choose,
+                onReview = importVm::review,
+                onAcknowledge = importVm::acknowledge,
+                onConfirm = importVm::confirm,
             )
         }
 
@@ -368,6 +416,10 @@ private fun SakutaRoot(
                                     onToggleHidden = mainVm::toggleAccountHidden,
                                     onSetPrimary = mainVm::setPrimaryAccount,
                                     onArchiveOrDelete = mainVm::archiveOrDeleteAccount,
+                                    onOpenImport = { id ->
+                                        if (id != null) importVm.selectAccount(id)
+                                        overlay = OverlayRoute.IMPORT
+                                    },
                                 )
 
                                 SakutaTab.ANALYTICS -> AnalyticsScreen(

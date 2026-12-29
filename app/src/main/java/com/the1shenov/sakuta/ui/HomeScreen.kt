@@ -392,6 +392,7 @@ private fun HeroPillChip(
 @Composable
 private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
     val rec = summary.latestReconciliation ?: return
+    val account = summary.accountBalances.firstOrNull { it.account.id == rec.accountId }?.account ?: return
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
         graphite = true,
@@ -399,12 +400,12 @@ private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
     ) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(account.name, style = MaterialTheme.typography.titleMedium, color = palette.primaryText)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Последняя выписка · до ${SakutaFormatters.formatShortDate(rec.periodEnd)}",
                     style = MaterialTheme.typography.bodyMedium,
