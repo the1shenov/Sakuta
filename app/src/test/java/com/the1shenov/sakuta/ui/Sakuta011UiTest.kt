@@ -29,13 +29,14 @@ import com.the1shenov.sakuta.backup.RestoreResult
 import com.the1shenov.sakuta.backup.SafetyBackupInfo
 import com.the1shenov.sakuta.backup.SnapshotCounts
 import com.the1shenov.sakuta.backup.SnapshotTotals
+import com.the1shenov.sakuta.data.AppSettings
 import com.the1shenov.sakuta.data.LedgerSnapshot
 import com.the1shenov.sakuta.data.ThemeMode
-import com.the1shenov.sakuta.data.ViewSettings
 import com.the1shenov.sakuta.domain.Account
 import com.the1shenov.sakuta.domain.AccountKind
 import com.the1shenov.sakuta.domain.Category
 import com.the1shenov.sakuta.domain.CategoryKind
+import com.the1shenov.sakuta.domain.DatasetMeta
 import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
 import org.junit.Assert.assertEquals
@@ -75,15 +76,14 @@ class Sakuta011UiTest {
         val homeState = SakutaUiState(
             isLoading = false,
             snapshot = LedgerSnapshot(
-                generation = 1L,
-                revision = 1L,
+                dataset = DatasetMeta(generation = 1L, revision = 1L, updatedAtEpochMs = 0L),
+                settings = AppSettings(themeMode = ThemeMode.DARK),
                 accounts = sampleAccounts,
                 categories = sampleCategories,
                 operations = emptyList(),
                 postings = emptyList(),
+                batches = emptyList(),
                 reconciliations = emptyList(),
-                importBatches = emptyList(),
-                settings = ViewSettings(themeMode = ThemeMode.DARK),
             ),
             homeDate = today,
             homeSummaryMonth = YearMonth.from(today),
