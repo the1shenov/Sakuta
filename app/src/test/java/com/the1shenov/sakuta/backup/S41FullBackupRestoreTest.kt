@@ -46,6 +46,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.coroutines.ContinuationInterceptor
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1798,6 +1799,129 @@ class S41FullBackupRestoreTest {
             liveDb.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun safetyMetaSummaryAndCallerCancellationAreCheckedBeforeReplacingTheLedger() = runBlocking {
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("meta-check-cache-")
+        val safety = newTempCacheDir("meta-check-safety-")
+        val password = "synthetic-cancel-meta".toCharArray()
+        val file = File(cache, "source.sktb")
+        try {
+            val repo = LedgerRepository(db)
+            val day = LocalDate.of(2026, 4, 1)
+            repo.createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = day))
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            service.exportToFile(file, password, fastLimits)
+            repo.recordIncome("credit", "op", accountId = "a", amountMinor = 300L, occurredOn = day)
+            val preview = service.prepareRestorePreview(file, password, fastLimits)
+            val before = captureFullState(db)
+            val tamper = FullLedgerBackupService(appContext(), db, cache, safety,
+                beforeApplyRestoreHook = {
+                    val meta = safety.listFiles()!!.single { it.name.endsWith(".meta.json") }
+                    val changed = JSONObject(meta.readText())
+                    changed.getJSONObject("totals").put("activeOperationsCount", 0)
+                    meta.writeText(changed.toString())
+                })
+            try {
+                tamper.confirmRestore(preview, password, fastLimits)
+                fail("A modified active operation count must block restore")
+            } catch (_: SafetyBackupFailedException) {
+                assertEquals(before, captureFullState(db))
+                assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            }
+
+            // No UI cancellation flag or CAS. The Job alone cancels just before apply.
+            var reached = false
+            val job = launch {
+                val caller = coroutineContext[Job]!!
+                val cancelling = FullLedgerBackupService(appContext(), db, cache, safety,
+                    beforeRestoreDecision = {
+                        reached = true
+                        caller.cancel()
+                    })
+                cancelling.confirmRestore(preview, password, fastLimits)
+            }
+            job.join()
+            assertTrue(reached && job.isCancelled)
+            assertEquals(before, captureFullState(db))
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            assertEquals(preview.capturedGeneration, db.datasetDao().get()!!.generation)
+
+            val restored = service.confirmRestore(preview, password, fastLimits)
+            val latest = restored.safetyBackup!!.file
+            val meta = File(safety, FullLedgerBackupService.SAFETY_BACKUP_META_FILE_NAME)
+            val legacy = JSONObject(meta.readText()).apply { remove("sktbSha256") }
+            meta.writeText(legacy.toString())
+            val fallback = service.getLatestSafetyBackup()!!
+            assertFalse(fallback.metadataVerified)
+            assertEquals(latest, fallback.file)
+            assertEquals(1, service.prepareRestorePreview(latest, password, fastLimits)
+                .backupTotals.activeOperationsCount)
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun skippedRecoveryRunsWhenExportEndsAndPartialDeletionNeverShowsSuccess() = runBlocking {
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("deferred-cache-")
+        val safety = newTempCacheDir("deferred-safety-")
+        val password = "synthetic-deferred".toCharArray()
+        val file = File(cache, "source.sktb")
+        try {
+            val repo = LedgerRepository(db)
+            repo.createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = LocalDate.of(2026, 4, 1)))
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            val failedMove = FullLedgerBackupService(appContext(), db, cache, safety,
+                fileMover = { _, _ -> throw IOException("rename") })
+            service.exportToFile(file, password, fastLimits)
+            val preview = service.prepareRestorePreview(file, password, fastLimits)
+            failedMove.confirmRestore(preview, password, fastLimits)
+            assertTrue(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            var deferred = false
+            failedMove.exportToStream(ByteArrayOutputStream(), password, fastLimits,
+                onProgress = {
+                    if (it.phase == BackupProgressPhase.READING_DATABASE) {
+                        deferred = !service.recoverPendingSafetyBackups()
+                    }
+                })
+            assertTrue(deferred)
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            val vm = BackupViewModel(service, { null }, { null }, { null })
+            val loaded = withTimeout(15_000) { vm.state.first { it.latestSafetyBackup != null } }
+            assertTrue(loaded.latestSafetyBackup!!.metadataVerified)
+            val obstacle = File(safety, FullLedgerBackupService.PENDING_SAFETY_PREFIX + "blocked")
+            assertTrue(obstacle.mkdir())
+            File(obstacle, "keep").writeText("synthetic")
+            vm.selectSafetyBackupForRestore()
+            vm.onRestorePasswordChange(String(password))
+            vm.deleteLatestSafetyBackup()
+            assertFalse(vm.state.value.canCancelActiveOperation)
+            val partial = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(partial.statusMessage)
+            assertNotNull(partial.errorMessage)
+            assertTrue(partial.latestSafetyBackup!!.file.exists())
+            assertTrue(partial.restorePassword.isEmpty())
+            assertTrue(obstacle.deleteRecursively())
+            vm.deleteLatestSafetyBackup()
+            val deleted = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(deleted.latestSafetyBackup)
+            assertNull(deleted.errorMessage)
+            assertTrue(deleted.statusMessage.orEmpty().contains("удалена"))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+            Dispatchers.resetMain()
         }
     }
 

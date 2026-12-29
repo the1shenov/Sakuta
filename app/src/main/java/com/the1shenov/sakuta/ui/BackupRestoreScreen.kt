@@ -683,7 +683,11 @@ private fun SafetyBackupCard(
                         color = palette.primaryText,
                     )
                     Text(
-                        text = "Создана перед заменой: ${formatEpochBishkek(safety.createdAtEpochMs)}",
+                        text = if (safety.metadataVerified) {
+                            "Создана перед заменой: ${formatEpochBishkek(safety.createdAtEpochMs)}"
+                        } else {
+                            "Дата создания неизвестна"
+                        },
                         style = MaterialTheme.typography.bodyMedium.tabular(),
                         color = palette.secondaryText,
                     )
@@ -709,13 +713,15 @@ private fun SafetyBackupCard(
                     },
                 )
                 Text(
-                    text = "Метаданные недоступны, но сам файл страховочной копии сохранён.",
+                    text = "Не удалось подтвердить целостность файла. Проверьте его с паролем в предпросмотре.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.tertiaryText,
                 )
             }
             Text(
-                text = if (safety.isPendingPromotion) {
+                text = if (!safety.metadataVerified) {
+                    "Для проверки нужен пароль, который использовался при восстановлении."
+                } else if (safety.isPendingPromotion) {
                     "Копия сохранена во временном слоте и доступна для отката или экспорта .sktb. Защищена тем же паролем, что использовался при восстановлении."
                 } else {
                     "Защищена тем же паролем, что использовался при восстановлении. Можно откатиться или сохранить копию на устройство."
@@ -1108,6 +1114,7 @@ private fun BackupProgressCard(
     val title = when (operation) {
         BackupOperationKind.EXPORT -> "Создание резервной копии"
         BackupOperationKind.EXPORT_SAFETY_BACKUP -> "Сохранение страховочной копии"
+        BackupOperationKind.DELETE_SAFETY_BACKUP -> "Удаление страховочной копии"
         BackupOperationKind.PREVIEW_RESTORE -> "Проверка резервной копии"
         BackupOperationKind.CONFIRM_RESTORE -> "Восстановление данных"
         null -> "Выполняется операция"
