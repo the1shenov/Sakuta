@@ -62,7 +62,9 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -1897,6 +1899,326 @@ class S41FullBackupRestoreTest {
             runCatching { srcDb.close() }
             runCatching { liveDb.close() }
             runCatching { healthyDb.close() }
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun confirmRestoreContinuousProtectionBarrierBlocksRecoveryDeleteAndConcurrentRestore() = runBlocking {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-barrier-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-barrier-safety-")
+        val backupFile = File(cacheDir, "incoming.sktb")
+        val password = "Barrier-Protection-2026!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            // Seed initial latest-safety-backup (State 0) so we can verify it is also preserved during barrier.
+            LedgerRepository(liveDb).createAccount(
+                "s0_c1",
+                Account("s0_acc", "Состояние 0", AccountKind.CASH, openingMinor = 111_000L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+            val setupService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val setupPreview = setupService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            setupService.confirmRestore(setupPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertNotNull(setupService.getLatestSafetyBackup())
+
+            // Mutate live DB to distinct State 1 (so pending-safety-* will hold State 1).
+            LedgerRepository(liveDb).recordIncome(
+                commandId = "s1_inc",
+                operationId = "s1_op_inc",
+                accountId = "acc_mbank",
+                amountMinor = 77_700L,
+                occurredOn = LocalDate.of(2026, 4, 10),
+                note = "Доход перед барьером",
+            )
+            val stateBeforeRestore = captureFullState(liveDb)
+
+            val enteredBarrier = CountDownLatch(1)
+            val releaseBarrier = CountDownLatch(1)
+
+            val barrierService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                beforeApplyRestoreHook = {
+                    enteredBarrier.countDown()
+                    assertTrue("Barrier must be released in time", releaseBarrier.await(15, TimeUnit.SECONDS))
+                },
+            )
+            val preview = barrierService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+
+            var firstResult: RestoreResult? = null
+            var firstError: Throwable? = null
+            val firstJob = launch(Dispatchers.Default) {
+                try {
+                    firstResult = barrierService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+                } catch (t: Throwable) {
+                    firstError = t
+                }
+            }
+
+            // Wait deterministically (no sleep!) until Phase 1 finished staging pending and entered Phase 2.
+            assertTrue("confirmRestore must reach barrier", enteredBarrier.await(15, TimeUnit.SECONDS))
+
+            // While paused between staging and applying:
+            // 1. pending-safety-* MUST exist on disk.
+            val pendingFiles = safetyDir.listFiles()?.filter {
+                it.name.startsWith(FullLedgerBackupService.PENDING_SAFETY_PREFIX) && it.name.endsWith(".sktb")
+            }.orEmpty()
+            assertEquals("Exactly one pending .sktb must be staged", 1, pendingFiles.size)
+
+            // 2. recoverPendingSafetyBackups() MUST skip (return false) and NOT delete pending!
+            assertFalse(barrierService.recoverPendingSafetyBackups())
+            assertTrue("Pending .sktb must survive recovery attempt during active restore", pendingFiles.single().exists())
+
+            // 3. getLatestSafetyBackup() MUST NOT touch pending and still return previous latest safely.
+            val cardDuringRestore = barrierService.getLatestSafetyBackup()
+            assertNotNull(cardDuringRestore)
+            assertEquals(111_000L, cardDuringRestore!!.totals.activeAccountsBalanceMinor)
+            assertTrue(pendingFiles.single().exists())
+
+            // 4. deleteLatestSafetyBackup() MUST be blocked (return false).
+            assertFalse(barrierService.deleteLatestSafetyBackup())
+            assertTrue(pendingFiles.single().exists())
+
+            // 5. Concurrent second confirmRestore MUST be rejected immediately without disturbing the first.
+            try {
+                barrierService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+                fail("Concurrent second confirmRestore must be rejected")
+            } catch (_: SafetyBackupFailedException) {
+                // expected
+            }
+            assertTrue(pendingFiles.single().exists())
+
+            // Release barrier and verify the first restore finishes cleanly and rollback works bit-for-bit!
+            releaseBarrier.countDown()
+            firstJob.join()
+            assertNull("First confirmRestore must succeed: $firstError", firstError)
+            assertNotNull(firstResult)
+            assertEquals(SafetyBackupPromotionStatus.PROMOTED, firstResult!!.safetyBackupStatus)
+
+            val promoted = barrierService.getLatestSafetyBackup()
+            assertNotNull(promoted)
+            assertFalse(promoted!!.isPendingPromotion)
+            val rbPreview = barrierService.prepareRestorePreview(promoted.file, password, limits = fastLimits)
+            barrierService.confirmRestore(rbPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(stateBeforeRestore, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingOrTamperedPendingBeforeApplyAbortsWithoutMutatingLiveDbAndAllowsRetry() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-tamper-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-tamper-safety-")
+        val backupFile = File(cacheDir, "incoming.sktb")
+        val password = "Tamper-Verify-2026!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            val srcState = captureFullState(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            // Seed previous latest-safety-backup and live DB with draft + receipt.
+            LedgerRepository(liveDb).createAccount(
+                "init_c1",
+                Account("init_acc", "Прежняя страховка", AccountKind.CASH, openingMinor = 99_000L, openingOn = LocalDate.of(2026, 4, 1)),
+            )
+            val cleanService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val initPreview = cleanService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            cleanService.confirmRestore(initPreview, safetyBackupPassword = password, limits = fastLimits)
+            val prevSafetyBytes = cleanService.getLatestSafetyBackup()!!.file.readBytes()
+
+            liveDb.draftDao().upsert(
+                DraftEntity(
+                    id = "keep_draft_on_tamper",
+                    kind = OperationKind.EXPENSE.name,
+                    amountRaw = "50",
+                    accountId = "acc_mbank",
+                    targetAccountId = null,
+                    categoryId = null,
+                    occurredOn = "2026-04-10",
+                    note = "Должен выжить при сбое страховки",
+                    feeRaw = "",
+                    updatedAtEpochMs = 5000L,
+                ),
+            )
+            val liveStateBefore = captureFullState(liveDb)
+            val metaBefore = LedgerRepository(liveDb).getDatasetMeta()
+            val receiptsBefore = countRows(liveDb, "receipts")
+
+            // Case 1: pending .sktb disappears right before apply!
+            val vanishService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                beforeApplyRestoreHook = {
+                    safetyDir.listFiles()
+                        ?.filter { it.name.startsWith(FullLedgerBackupService.PENDING_SAFETY_PREFIX) && it.name.endsWith(".sktb") }
+                        ?.forEach { assertTrue(it.delete()) }
+                },
+            )
+            val p1 = vanishService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            try {
+                vanishService.confirmRestore(p1, safetyBackupPassword = password, limits = fastLimits)
+                fail("Expected SafetyBackupFailedException when pending .sktb vanished before apply")
+            } catch (_: SafetyBackupFailedException) {
+                // expected
+            }
+            assertEquals(liveStateBefore, captureFullState(liveDb))
+            assertEquals(metaBefore, LedgerRepository(liveDb).getDatasetMeta())
+            assertEquals(receiptsBefore, countRows(liveDb, "receipts"))
+            assertNotNull(liveDb.draftDao().getById("keep_draft_on_tamper"))
+            assertTrue(prevSafetyBytes.contentEquals(cleanService.getLatestSafetyBackup()!!.file.readBytes()))
+
+            // Case 2: pending .sktb is tampered (same size, 1 byte flipped -> SHA-256 mismatch) right before apply!
+            val tamperService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                beforeApplyRestoreHook = {
+                    safetyDir.listFiles()
+                        ?.filter { it.name.startsWith(FullLedgerBackupService.PENDING_SAFETY_PREFIX) && it.name.endsWith(".sktb") }
+                        ?.forEach { file ->
+                            val bytes = file.readBytes()
+                            bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0x5A).toByte()
+                            file.writeBytes(bytes)
+                        }
+                },
+            )
+            val p2 = tamperService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            try {
+                tamperService.confirmRestore(p2, safetyBackupPassword = password, limits = fastLimits)
+                fail("Expected SafetyBackupFailedException when pending .sktb was tampered before apply")
+            } catch (_: SafetyBackupFailedException) {
+                // expected
+            }
+            assertEquals(liveStateBefore, captureFullState(liveDb))
+            assertEquals(metaBefore, LedgerRepository(liveDb).getDatasetMeta())
+            assertNotNull(liveDb.draftDao().getById("keep_draft_on_tamper"))
+            assertTrue(prevSafetyBytes.contentEquals(cleanService.getLatestSafetyBackup()!!.file.readBytes()))
+
+            // Protection must be cleanly released -> subsequent valid confirmRestore succeeds!
+            val p3 = cleanService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val okRes = cleanService.confirmRestore(p3, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PROMOTED, okRes.safetyBackupStatus)
+            assertEquals(srcState, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun redmiScenarioCancelledOperationsExcludedFromUserActiveCountsAcrossExportRestoreRollbackAndRestart() = runTest {
+        val db = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-redmi-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-redmi-safety-")
+        val backupFile = File(cacheDir, "redmi-22som.sktb")
+        val password = "Redmi-Scenario-2026!".toCharArray()
+        val d1 = LocalDate.of(2026, 4, 1)
+        val d2 = LocalDate.of(2026, 4, 2)
+
+        try {
+            val repo = LedgerRepository(db)
+            repo.createAccount(
+                "r_acc",
+                Account("acc_mbank", "MBANK", AccountKind.MBANK, openingMinor = 2_200L, openingOn = d1, isPrimary = true),
+            )
+            // Create 3 operations and cancel all 3 -> 0 active operations, 3 cancelled rows in DB, balance 22.00 som.
+            for (i in 1..3) {
+                repo.recordExpense(
+                    commandId = "r_exp_$i",
+                    operationId = "op_cancel_$i",
+                    accountId = "acc_mbank",
+                    amountMinor = 1_000L * i,
+                    occurredOn = d1,
+                    note = "Отменённая #$i",
+                )
+                repo.cancelOperation(
+                    commandId = "r_can_$i",
+                    operationId = "op_cancel_$i",
+                    expectedVersion = 1L,
+                    expectedGeneration = 1L,
+                )
+            }
+
+            val service = FullLedgerBackupService(appContext(), db, cacheDir, safetyDir)
+            val exportRes = service.exportToFile(backupFile, password, limits = fastLimits)
+            assertEquals("Technical counts keep all 3 cancelled ops", 3, exportRes.counts.operations)
+            assertEquals("User activeOperationsCount must be 0", 0, exportRes.totals.activeOperationsCount)
+            assertEquals(2_200L, exportRes.totals.activeAccountsBalanceMinor)
+
+            // Add +100.00 som income -> balance 122.00 som, 1 active operation (4 total rows in DB).
+            repo.recordIncome(
+                commandId = "r_inc_100",
+                operationId = "op_inc_100",
+                accountId = "acc_mbank",
+                amountMinor = 10_000L,
+                occurredOn = d2,
+                note = "Пополнение",
+            )
+
+            // Preview restoring 22-som backup: 122 -> 22 and 1 -> 0 active operations!
+            val preview = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            assertEquals(12_200L, preview.diff.current.activeAccountsBalanceMinor)
+            assertEquals(2_200L, preview.diff.backup.activeAccountsBalanceMinor)
+            assertEquals(1, preview.diff.current.activeOperationsCount)
+            assertEquals(0, preview.diff.backup.activeOperationsCount)
+
+            // Restore 22-som backup: restored has 0 active ops, safety card has 122 som & 1 active op!
+            val restoreRes = service.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(0, restoreRes.totals.activeOperationsCount)
+            assertEquals(2_200L, restoreRes.totals.activeAccountsBalanceMinor)
+            assertEquals("Cancelled ops preserved in restored DB", 3, db.operationDao().getAll().size)
+
+            val safety = service.getLatestSafetyBackup()!!
+            assertEquals(12_200L, safety.totals.activeAccountsBalanceMinor)
+            assertEquals("Safety backup active ops must be 1, not 4", 1, safety.totals.activeOperationsCount)
+            assertEquals(4, safety.counts.operations)
+
+            // Rollback to safety backup -> simulate restart with fresh service instance.
+            val rbPreview = service.prepareRestorePreview(safety.file, password, limits = fastLimits)
+            assertEquals(2_200L, rbPreview.diff.current.activeAccountsBalanceMinor)
+            assertEquals(12_200L, rbPreview.diff.backup.activeAccountsBalanceMinor)
+            assertEquals(0, rbPreview.diff.current.activeOperationsCount)
+            assertEquals(1, rbPreview.diff.backup.activeOperationsCount)
+
+            val rbRes = service.confirmRestore(rbPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(1, rbRes.totals.activeOperationsCount)
+            assertEquals(12_200L, rbRes.totals.activeAccountsBalanceMinor)
+
+            // Restart verification: 122.00 som balance, 1 active income, 3 cancelled ops still in DB.
+            val restartedService = FullLedgerBackupService(appContext(), db, cacheDir, safetyDir)
+            restartedService.recoverPendingSafetyBackups()
+            val allOps = db.operationDao().getAll()
+            assertEquals(4, allOps.size)
+            assertEquals(3, allOps.count { it.cancelled })
+            assertEquals(1, allOps.count { !it.cancelled })
+            val accountsById = db.accountDao().getAll().map { it.toDomain() }.associateBy { it.id }
+            val opsById = allOps.map { it.toDomain() }.associateBy { it.id }
+            val postings = db.postingDao().getAll().map { it.toDomain() }
+            assertEquals(12_200L, LedgerCalculator.accountBalanceThrough(accountsById.getValue("acc_mbank"), opsById, postings, d2))
+        } finally {
+            db.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
         }

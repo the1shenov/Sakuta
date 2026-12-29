@@ -1,36 +1,33 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-29 (этап **S4.1 — Full Encrypted Backup & Restore**, ветка `s4.1/encrypted-backup`, версия `0.1.0` / `versionCode = 5`)
+Последнее обновление: 2026-12-30 (выпуск **0.1.1 / versionCode = 6**, ветка `fix/0.1.1-backup-ui` от `main` `8c4c9ab`)
 
-## 1. Цель этапа S4.1
-Реализовать полную переносимую парольно-зашифрованную резервную копию (`.sktb`) и безопасное двухфазное восстановление для полной схемы Room v2 (без изменения схемы БД и без привязки к Android Keystore / ключу подписи APK), с монохромным UI в Настройках и регрессионным покрытием T10/T14.
+## 1. Цель выпуска 0.1.1
+Закрыть окно гонки и предтранзакционной проверки страховочной копии в `FullLedgerBackupService.confirmRestore`, исправить два дефекта экрана резервной копии на Redmi (`activeOperationsCount` и вёрстка «Итоговый остаток»), обновить материал Liquid Glass в холодный графит и выполнить редизайн Главной (компактная карточка баланса + приподнятый `+` с долгим тапом) и Редактора операции (опущенный вариант макета).
 
 ## 2. Среда исполнения
 - **Локально (телефон):** Android ARM64 (`aarch64`, `com.agy` sandbox). Android SDK/эмулятор локально отсутствуют.
 - **CI (GitHub Actions, Ubuntu x64):**
-  - PR CI (`.github/workflows/android-debug.yml`) — без секретов; прогоняет `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверку манифеста.
-  - Personal Release (`.github/workflows/android-release.yml`) — только вручную через `workflow_dispatch` с `main`.
-- **Инструментальные тесты (`:app:connectedDebugAndroidTest`) и эмулятор:** НЕ запускались.
+  - PR CI (`.github/workflows/android-debug.yml`) — без секретов; прогоняет `:app:testDebugUnitTest` (включая Robolectric + Compose UI tests), `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверку манифеста.
+  - Personal Release (`.github/workflows/android-release.yml`) — не запускался (до ручной проверки и аудита).
+- **Инструментальные тесты (`:app:connectedDebugAndroidTest`) и эмулятор:** НЕ запускались; скриншоты на эмуляторе недоступны в текущей среде.
 
-## 3. Что реализовано в S4.1
-- **Ядро бэкапа и восстановления (`FullLedgerSnapshotCodec.kt`, `FullLedgerBackupService.kt`, `LedgerDaos.kt`, `LedgerRepository.kt`, `SakutaApp.kt`):**
-  - Согласованный логический снимок Room v2 (все 9 рабочих таблиц: `accounts`, `categories`, `operations`, `postings`, `import_batches`, `import_rows`, `allocations`, `reconciliations`, `settings`) читается в одной Room-транзакции; `drafts`, `receipts` и `s0_probe_entries` исключены.
-  - Переносимый контейнер `SKTB v1` (`PBKDF2-HMAC-SHA256` + потоковый `AES-256-GCM`, 64 КиБ чанки, лимит 32 МиБ).
-  - Двухфазное восстановление (`prepareRestorePreview` → `confirmRestore`): расшифровка в приватный временный файл, валидация во временной Room v2 БД (`PRAGMA integrity_check`, `PRAGMA foreign_key_check`), расчёт diff, проверка `generation`/`revision` перед заменой, создание и верификация постоянной зашифрованной страховочной копии в `filesDir/safety_backups/latest-safety-backup.sktb` (защищена паролем восстановления; доступна для отката, экспорта и удаления в UI), неотменяемая (`NonCancellable`) атомарная замена таблиц с очисткой `drafts`/`receipts` и увеличением `generation + 1`.
-  - Безопасный экспорт в SAF (`exportToStream` полностью шифрует `.sktb` во временный файл до записи в `OutputStream`, при отмене/ошибке удаляет пустой SAF-документ через `DocumentsContract.deleteDocument`) и автоочистка осиротевших временных файлов в `cacheDir` при старте `SakutaApp.onCreate()`.
-  - В `LedgerRepository` добавлена проверка `expectedGeneration` для `updateViewSettings` и `resetHomeViewSettings`.
-- **UI, ViewModel и навигация (`BackupViewModel.kt`, `BackupRestoreScreen.kt`, `AccountsAndSettingsScreens.kt`, `MainActivity.kt`, `SakutaIcons.kt`):**
-  - Секция «Резервная копия» в Настройках с переходом на отдельный экран `OverlayRoute.BACKUP` (строгий монохром AMOLED Black + White + Liquid Glass).
-  - Экспорт через системный SAF `CreateDocument("application/octet-stream")` с именем `sakuta-backup-YYYY-MM-DD-HHmm.sktb` (без запроса доступа ко всему хранилищу), валидация пароля (≥ 8 символов, двойной ввод, поддержка длинных фраз и вставки, переключатель видимости), прогресс, отмена и немедленная очистка пароля из `CharArray` и UI state.
-  - Восстановление через системный SAF `OpenDocument` с фазой предпросмотра (дата копии, сравнение счетов, операций, выписок и итогового остатка с учётом `hideBalances`), явным предупреждением об удалении черновиков, предложением сначала создать копию текущих данных, двухшаговым подтверждением замены, блокировкой отмены/выхода во время `APPLYING_RESTORE` и карточкой управления последней страховочной копией (откат, экспорт, удаление).
-- **Версия и документация (`version.properties`, `CHANGELOG.md`, `STATUS.md`):**
-  - Версия `0.1.0` (`versionCode = 5`).
+## 3. Что реализовано в 0.1.1
+- **Целостность восстановления (`FullLedgerBackupService.kt`):**
+  - Непрерывная защита `confirmRestore` (без разрыва `activeTempOps` между подготовкой `pending` и применением) + блокировка одновременного второго `confirmRestore` + отложенный повтор пропущенного `recoverPendingSafetyBackups()` без блокировки главного потока.
+  - Предтранзакционная проверка `verifyPendingSafetyBeforeApply` (наличие, `safetyId`, `expectedTargetGeneration`, размер и `SHA-256` пары `.sktb` + `meta.json`) на IO до очистки таблиц.
+- **Резервная копия (`BackupRestoreScreen.kt`):**
+  - Пользовательские счётчики операций и TalkBack переведены на `totals.activeOperationsCount`; при `!metadataVerified` показывается «Нет данных».
+  - «Итоговый остаток» в предпросмотре вынесен на отдельную строку с адаптивным 2-колоночным / вертикальным размещением «Сейчас» и «В копии» без обрезания знака, тыйынов и валюты.
+- **Liquid Glass, Главная и Редактор (`SakutaDesignSystem.kt`, `LiquidGlass.kt`, `SakutaIcons.kt`, `HomeScreen.kt`, `MainActivity.kt`, `OperationEditorScreen.kt`):**
+  - Холодный графит (`#000000` фон, `#151B24` карточки, `#1C2430` клавиши, `#293444` нажатие, `#FFFFFF`/`#BCC4CF` текст), переиспользуемый `LiquidGlassKeySurface`, поддержка светлой темы.
+  - Белая карточка баланса с одной горизонтальной чёрной капсулой «Перевод» (готовой к паре с «Импорт выписки» в S4.2); приподнятый 58 dp `+` с взаимоисключающими коротким (Расход) и долгим тапом (меню Расход/Доход/Перевод).
+  - Редактор операции без заголовка «Новая операция» и текстовой кнопки вставки: верхняя строка (крестик + капсула типов), сумма по центру + круглая кнопка буфера справа, единая стеклянная карточка параметров с BottomSheet/календарём/комментарием, клавиатура 4×3 и широкая белая кнопка «Сохранить» (блокируется при нулевой/некорректной сумме или переводе себе).
+- **Версия и документация:** `version.properties` (`0.1.1` / `6`), `CHANGELOG.md`, `STATUS.md`.
 
 ## 4. Тесты и проверки
-- **Unit + Robolectric (GitHub Actions CI, PR #6):** 53 пройдено, 0 провалено, 0 пропущено (включая 12 комплексных регрессионных наборов `S41FullBackupRestoreTest.kt`: полный цикл Room v2, исключение `drafts`/`receipts`/`s0_probe_entries` и локальный `generation + 1`, чистая установка и повторное восстановление без дублей, негативные сценарии T10, блокировка при изменении БД после предпросмотра, отказ страховочной копии, регрессия `generation` в `OperationEditorViewModel` / отложенных командах / черновиках + идемпотентность/конфликт `commandId`, переживание `bankId`/allocations и повторный импорт без дублей, а также правки обоих раундов аудита P1/P2/P3: откат/экспорт/удаление страховочной копии, сохранение прежней `latest-safety-backup` при сбое отката и удаление `pending-safety-*`, реальный `Job.cancel()` во время `APPLYING_RESTORE` без потери `RestoreResult`, явное предупреждение при `DocumentsContract.deleteDocument == false`, 0 байт в потоке при отмене `exportToStream` и синхронизированная очистка осиротевших временных файлов).
-- **Сборка и проверки CI:** `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверка манифеста — всё успешно (код выхода 0).
-- **Доступные артефакты PR CI (до merge):** `sakuta-debug-apk`, `sakuta-release-unsigned-apk`, `sakuta-reports`.
-- **Не проверено автоматически:** `:app:connectedDebugAndroidTest` и ручная проверка на Redmi Note 14 Pro 4G (нет подключённого эмулятора/устройства в CI).
+- Ожидают подтверждения прогона в GitHub Actions CI на ветке `fix/0.1.1-backup-ui`.
+- Добавлены регрессионные тесты в `S41FullBackupRestoreTest.kt` (барьер без sleep, исчезновение/подмена `pending`, сценарий Redmi 22 → 122 → 22 → откат) и Compose UI-тесты `Sakuta011UiTest.kt`.
 
 ## 5. Следующее действие
-- Аудит PR #6 владельцем (Codex/Astra по желанию владельца) и ручная проверка на Redmi (через Debug APK из CI или после merge в `main` — через ручной `android-release.yml`). PR #6 не смержен.
+- Дождаться зелёного PR CI, скачать Debug APK (`sakuta-debug-0.1.1-6.apk`) и SHA-256 в `Download`, передать отчёт на независимый аудит и ручную проверку на Redmi Note 14 Pro 4G. Не мержить и не запускать S4.2 до подтверждения.
