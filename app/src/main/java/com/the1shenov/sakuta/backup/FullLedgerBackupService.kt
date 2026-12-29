@@ -1411,9 +1411,9 @@ class FullLedgerBackupService(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun readCurrentGenerationSync(): Long {
+    private fun readCurrentGenerationSync(): Long? {
         db.openHelper.readableDatabase.query("SELECT generation FROM datasets WHERE id = 1").use { cursor ->
-            return if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+            return if (cursor.moveToFirst()) cursor.getLong(0) else null
         }
     }
 

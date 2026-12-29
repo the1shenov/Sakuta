@@ -1865,8 +1865,8 @@ class S41FullBackupRestoreTest {
             val pendingMeta = File(safetyDir, pendingSktb.name.removeSuffix(".sktb") + ".meta.json")
             assertTrue(pendingMeta.exists())
 
-            // Simulate DB read failure by closing liveDb before running recovery!
-            liveDb.close()
+            // Simulate real SQLite read failure on datasets table before running recovery!
+            liveDb.openHelper.writableDatabase.execSQL("DROP TABLE datasets")
             val unreadableDbService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
             assertTrue(unreadableDbService.recoverPendingSafetyBackups())
 
