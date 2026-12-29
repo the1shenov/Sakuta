@@ -161,8 +161,6 @@ fun HomeScreen(
                                 onSelectAccountFilter = onSelectAccountFilter,
                                 onToggleHideBalances = onToggleHideBalances,
                                 onQuickTransfer = { onQuickAction(OperationKind.TRANSFER) },
-                                onQuickExpense = { onQuickAction(OperationKind.EXPENSE) },
-                                onQuickIncome = { onQuickAction(OperationKind.INCOME) },
                             )
                         }
                         HomeSection.LAST_STATEMENT -> {
@@ -207,8 +205,6 @@ private fun IosHeroBalanceCard(
     onSelectAccountFilter: (String?) -> Unit,
     onToggleHideBalances: () -> Unit,
     onQuickTransfer: () -> Unit,
-    onQuickExpense: () -> Unit,
-    onQuickIncome: () -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
     val animationsEnabled = rememberAnimationsEnabled()
@@ -233,8 +229,8 @@ private fun IosHeroBalanceCard(
         contentColor = palette.balanceCardText,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Compact account pill switcher
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -306,7 +302,7 @@ private fun IosHeroBalanceCard(
 
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(palette.balanceCardChipBg)
                             .pressScaleClickable { onToggleHideBalances() },
@@ -343,16 +339,22 @@ private fun IosHeroBalanceCard(
                 }
             }
 
-            HorizontalDivider(color = palette.balanceCardChipBg)
-
-            // 3 Quick Actions: Перевод, Расход, Доход (S4 will swap 3rd to Импорт).
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                HeroCircleAction(icon = SakutaIcons.Transfer, label = "Перевод", onClick = onQuickTransfer)
-                HeroCircleAction(icon = SakutaIcons.ExpenseArrow, label = "Расход", onClick = onQuickExpense)
-                HeroCircleAction(icon = SakutaIcons.IncomeArrow, label = "Доход", onClick = onQuickIncome)
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(palette.balanceCardText)
+                        .pressScaleClickable(scaleOnPress = 0.97f) { onQuickTransfer() }
+                        .padding(horizontal = 32.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(SakutaIcons.Transfer, contentDescription = null,
+                        tint = palette.balanceCard, modifier = Modifier.size(21.dp))
+                    Text("Перевод", style = MaterialTheme.typography.titleMedium,
+                        color = palette.balanceCard)
+                }
             }
         }
     }
@@ -388,47 +390,11 @@ private fun HeroPillChip(
 }
 
 @Composable
-private fun HeroCircleAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit,
-) {
-    val palette = LocalSakutaPalette.current
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .pressScaleClickable(scaleOnPress = 0.96f) { onClick() }
-            .padding(horizontal = 14.dp, vertical = 2.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(palette.balanceCardText),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = palette.balanceCard,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = palette.balanceCardText,
-        )
-    }
-}
-
-@Composable
 private fun LastStatementCard(summary: HomeUiSummary, hideBalances: Boolean) {
     val rec = summary.latestReconciliation ?: return
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
@@ -481,6 +447,7 @@ private fun MonthSummaryCard(
     val masked = SakutaFormatters.MASKED_AMOUNT
 
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,
@@ -724,6 +691,7 @@ private fun RecentOperationsCard(
 ) {
     val palette = LocalSakutaPalette.current
     LiquidGlassSurface(
+        graphite = true,
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = SakutaRadii.card,
         intensity = GlassIntensity.SUBTLE,

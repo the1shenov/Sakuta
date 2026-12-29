@@ -13,6 +13,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,7 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -72,6 +74,7 @@ import com.the1shenov.sakuta.ui.design.SakutaMotion
 import com.the1shenov.sakuta.ui.design.SakutaRadii
 import com.the1shenov.sakuta.ui.design.SakutaSpacing
 import com.the1shenov.sakuta.ui.design.pressScaleClickable
+import com.the1shenov.sakuta.ui.design.pressScaleCombinedClickable
 import com.the1shenov.sakuta.ui.design.rememberAnimationsEnabled
 
 private enum class OverlayRoute {
@@ -178,8 +181,7 @@ private fun SakutaRoot(
     }
 
     val closeBackupScreen: () -> Unit = {
-        if (backupState.canCancelActiveOperation) {
-            backupVm.onScreenClosed()
+        if (backupVm.onScreenClosed()) {
             overlay = OverlayRoute.SETTINGS
         }
     }
@@ -250,7 +252,7 @@ private fun SakutaRoot(
                 onStartRestorePreview = backupVm::startRestorePreview,
                 onConfirmRestore = backupVm::confirmRestore,
                 onClearPreview = backupVm::clearPreview,
-                onCancelOperation = backupVm::cancelActiveOperation,
+                onCancelOperation = { backupVm.cancelActiveOperation() },
                 onSelectSafetyBackupForRestore = backupVm::selectSafetyBackupForRestore,
                 onRequestExportSafetyBackup = {
                     exportSafetyBackupLauncher.launch(backupVm.defaultSafetyExportFileName())
@@ -287,6 +289,10 @@ private fun SakutaRoot(
 
         OverlayRoute.NONE -> {
             val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            var showQuickAddMenu by remember { mutableStateOf(false) }
+            BackHandler(enabled = showQuickAddMenu) {
+                showQuickAddMenu = false
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -302,13 +308,16 @@ private fun SakutaRoot(
                                 SakutaTab.ACCOUNTS -> "Счета"
                                 SakutaTab.ANALYTICS -> "Аналитика"
                             },
-                            onOpenSettings = { overlay = OverlayRoute.SETTINGS },
+                            onOpenSettings = {
+                                showQuickAddMenu = false
+                                overlay = OverlayRoute.SETTINGS
+                            },
                         )
                     },
                     snackbarHost = {
                         SnackbarHost(
                             hostState = snackbarHostState,
-                            modifier = Modifier.padding(bottom = 92.dp),
+                            modifier = Modifier.padding(bottom = 100.dp),
                         )
                     },
                 ) { innerPadding ->
@@ -380,13 +389,46 @@ private fun SakutaRoot(
                     }
                 }
 
+                // Compact quick-add choice popup on long press of "+".
+                if (showQuickAddMenu && !imeVisible) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = if (palette.isDark) 0.45f else 0.20f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { showQuickAddMenu = false },
+                            ),
+                    )
+                    QuickAddKindMenu(
+                        onSelectKind = { kind ->
+                            showQuickAddMenu = false
+                            openNewOperation(kind)
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 96.dp, start = 24.dp, end = 24.dp),
+                    )
+                }
+
                 // Hide floating Liquid Glass nav bar cleanly when keyboard is open (e.g. searching in History).
                 if (!imeVisible) {
                     LiquidGlassBottomNavBar(
                         selectedTab = state.selectedTab,
                         showAddButton = !state.needsOnboarding && state.snapshot != null,
-                        onSelectTab = mainVm::selectTab,
-                        onAddClick = { openNewOperation(OperationKind.EXPENSE) },
+                        onSelectTab = { tab ->
+                            showQuickAddMenu = false
+                            mainVm.selectTab(tab)
+                        },
+                        onAddClick = {
+                            showQuickAddMenu = false
+                            openNewOperation(OperationKind.EXPENSE)
+                        },
+                        onAddLongClick = {
+                            showQuickAddMenu = true
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
@@ -458,20 +500,68 @@ private fun SakutaCompactTopBar(
     }
 }
 
+@Composable
+internal fun QuickAddKindMenu(
+    onSelectKind: (OperationKind) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalSakutaPalette.current
+    LiquidGlassSurface(
+        modifier = modifier.width(236.dp),
+        cornerRadius = 22.dp,
+        intensity = GlassIntensity.PROMINENT,
+    ) {
+        Column(
+            modifier = Modifier.padding(6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            listOf(
+                Triple(OperationKind.EXPENSE, "Расход", SakutaIcons.ExpenseArrow),
+                Triple(OperationKind.INCOME, "Доход", SakutaIcons.IncomeArrow),
+                Triple(OperationKind.TRANSFER, "Перевод", SakutaIcons.Transfer),
+            ).forEach { (kind, label, icon) ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .pressScaleClickable { onSelectKind(kind) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.primaryText,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /**
  * Floating iOS Liquid Glass capsule bottom navigation:
  * Главная | История | (+) | Счета | Аналитика
  *
  * - Smooth spring-animated active pill indicator.
- * - Guaranteed visual gap between active pill and centered "+" button (never touches white-on-white!).
- * - Minimalist vector icons above 11sp Medium labels.
+ * - Guaranteed visual gap between active pill and centered elevated 58dp "+" button.
+ * - Short press on "+" opens Expense editor; long press opens quick kind picker without firing both.
  */
 @Composable
-private fun LiquidGlassBottomNavBar(
+internal fun LiquidGlassBottomNavBar(
     selectedTab: SakutaTab,
     showAddButton: Boolean,
     onSelectTab: (SakutaTab) -> Unit,
     onAddClick: () -> Unit,
+    onAddLongClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSakutaPalette.current
@@ -485,100 +575,102 @@ private fun LiquidGlassBottomNavBar(
         SakutaTab.ANALYTICS -> 4
     }
 
-    LiquidGlassSurface(
+    Box(
         modifier = modifier.fillMaxWidth(),
-        cornerRadius = SakutaRadii.navCapsule,
-        intensity = GlassIntensity.PROMINENT,
+        contentAlignment = Alignment.BottomCenter,
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+        LiquidGlassSurface(
+            modifier = Modifier.fillMaxWidth().testTag("navigation"),
+            graphite = true,
+            cornerRadius = SakutaRadii.navCapsule,
+            intensity = GlassIntensity.PROMINENT,
         ) {
-            val slotWidth = maxWidth / 5f
-            // Horizontal inset inside each slot guarantees a clean gap from the central "+" button!
-            val pillHorizontalInset = 4.dp
-            val pillWidth = (slotWidth - pillHorizontalInset * 2).coerceAtLeast(36.dp)
-            val targetOffset = slotWidth * activeSlotIndex + pillHorizontalInset
-            val indicatorOffset by animateDpAsState(
-                targetValue = targetOffset,
-                animationSpec = if (animationsEnabled) SakutaMotion.tabSpring() else androidx.compose.animation.core.snap(),
-                label = "navPillOffset",
-            )
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                val slotWidth = maxWidth / 5f
+                // Horizontal inset inside each slot guarantees a clean gap from the central "+" button.
+                val pillHorizontalInset = if (slotWidth < 64.dp) 2.dp else 5.dp
+                val pillWidth = (slotWidth - pillHorizontalInset * 2).coerceAtLeast(36.dp)
+                val targetOffset = slotWidth * activeSlotIndex + pillHorizontalInset
+                val indicatorOffset by animateDpAsState(
+                    targetValue = targetOffset,
+                    animationSpec = if (animationsEnabled) SakutaMotion.tabSpring() else androidx.compose.animation.core.snap(),
+                    label = "navPillOffset",
+                )
 
-            // Animated floating active light capsule behind the selected tab
+                // Animated floating active light capsule behind the selected tab
+                Box(
+                    modifier = Modifier
+                        .offset(x = indicatorOffset)
+                        .width(pillWidth)
+                        .height(52.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(palette.primaryAccent),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    NavSlotItem(
+                        icon = SakutaIcons.House,
+                        label = "Главная",
+                        selected = selectedTab == SakutaTab.HOME,
+                        onClick = { onSelectTab(SakutaTab.HOME) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    NavSlotItem(
+                        icon = SakutaIcons.History,
+                        label = "История",
+                        selected = selectedTab == SakutaTab.HISTORY,
+                        onClick = { onSelectTab(SakutaTab.HISTORY) },
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    // Dedicated slot for the "+" button.
+                    Spacer(modifier = Modifier.weight(1f).height(52.dp))
+
+                    NavSlotItem(
+                        icon = SakutaIcons.Wallet,
+                        label = "Счета",
+                        selected = selectedTab == SakutaTab.ACCOUNTS,
+                        onClick = { onSelectTab(SakutaTab.ACCOUNTS) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    NavSlotItem(
+                        icon = SakutaIcons.Chart,
+                        label = "Аналитика",
+                        selected = selectedTab == SakutaTab.ANALYTICS,
+                        onClick = { onSelectTab(SakutaTab.ANALYTICS) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (showAddButton) {
             Box(
                 modifier = Modifier
-                    .offset(x = indicatorOffset)
-                    .width(pillWidth)
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(palette.primaryAccent),
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                    .align(Alignment.Center)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(palette.primaryAccent)
+                    .semantics { contentDescription = "Добавить операцию" }
+                    .pressScaleCombinedClickable(
+                        scaleOnPress = 0.94f,
+                        onLongClick = onAddLongClick,
+                        onClick = onAddClick,
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                NavSlotItem(
-                    icon = SakutaIcons.House,
-                    label = "Главная",
-                    selected = selectedTab == SakutaTab.HOME,
-                    onClick = { onSelectTab(SakutaTab.HOME) },
-                    modifier = Modifier.weight(1f),
-                )
-                NavSlotItem(
-                    icon = SakutaIcons.History,
-                    label = "История",
-                    selected = selectedTab == SakutaTab.HISTORY,
-                    onClick = { onSelectTab(SakutaTab.HISTORY) },
-                    modifier = Modifier.weight(1f),
-                )
-
-                // Centered elevated "+" button with clean visual separation
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (showAddButton) {
-                        Box(
-                            modifier = Modifier
-                                .size(50.dp)
-                                .shadow(
-                                    elevation = 8.dp,
-                                    shape = CircleShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.55f),
-                                    spotColor = Color.Black.copy(alpha = 0.65f),
-                                )
-                                .clip(CircleShape)
-                                .background(palette.primaryAccent)
-                                .semantics { contentDescription = "Добавить операцию" }
-                                .pressScaleClickable(scaleOnPress = 0.94f) { onAddClick() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = SakutaIcons.Plus,
-                                contentDescription = null,
-                                tint = palette.onPrimaryAccent,
-                                modifier = Modifier.size(24.dp),
-                            )
-                        }
-                    }
-                }
-
-                NavSlotItem(
-                    icon = SakutaIcons.Wallet,
-                    label = "Счета",
-                    selected = selectedTab == SakutaTab.ACCOUNTS,
-                    onClick = { onSelectTab(SakutaTab.ACCOUNTS) },
-                    modifier = Modifier.weight(1f),
-                )
-                NavSlotItem(
-                    icon = SakutaIcons.Chart,
-                    label = "Аналитика",
-                    selected = selectedTab == SakutaTab.ANALYTICS,
-                    onClick = { onSelectTab(SakutaTab.ANALYTICS) },
-                    modifier = Modifier.weight(1f),
+                Icon(
+                    imageVector = SakutaIcons.Plus,
+                    contentDescription = null,
+                    tint = palette.onPrimaryAccent,
+                    modifier = Modifier.size(26.dp),
                 )
             }
         }
