@@ -289,6 +289,7 @@ fun OperationEditorScreen(
         }
         val keypadToSaveGap = if (maxHeight < 700.dp) 24.dp else 26.dp
         val scrollState = rememberScrollState()
+        val scrollInset = if (maxHeight < 700.dp) 8.dp else 0.dp
 
         if (activeSheet == EditorSheetKind.NOTE || activeSheet == EditorSheetKind.FEE) {
             val fee = activeSheet == EditorSheetKind.FEE
@@ -372,7 +373,7 @@ fun OperationEditorScreen(
 
             EditorMiddle(
                 modifier = Modifier
-                    .padding(bottom = if (maxHeight < 700.dp) 8.dp else 0.dp)
+                    .padding(bottom = scrollInset)
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(scrollState),
