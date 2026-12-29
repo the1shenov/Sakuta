@@ -1802,6 +1802,56 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun recoveryNeverPromotesAnOlderPendingPairOverTheCurrentRollback() = runTest {
+        val db = newInMemoryDb()
+        val cache = newTempCacheDir("rollback-order-cache-")
+        val safety = newTempCacheDir("rollback-order-safety-")
+        val incoming = File(cache, "incoming.sktb")
+        val password = "synthetic-generation-order".toCharArray()
+        try {
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            val repo = LedgerRepository(db)
+            val day = LocalDate.of(2026, 4, 1)
+            repo.createAccount("account", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = day))
+            service.exportToFile(incoming, password, limits = fastLimits)
+            repo.recordIncome(commandId = "first", operationId = "one", accountId = "a",
+                amountMinor = 200L, occurredOn = day)
+            val broken = FullLedgerBackupService(appContext(), db, cache, safety,
+                fileMover = { _, _ -> throw IOException("rename") })
+            val first = broken.confirmRestore(broken.prepareRestorePreview(incoming, password, fastLimits),
+                password, fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PENDING_PROMOTION, first.safetyBackupStatus)
+            val older = safety.listFiles()!!.associate { it.name to it.readBytes() }
+            assertEquals(2, older.size)
+
+            repo.recordIncome(commandId = "second", operationId = "two", accountId = "a",
+                amountMinor = 400L, occurredOn = day)
+            val expected = captureFullState(db)
+            val second = service.confirmRestore(service.prepareRestorePreview(incoming, password, fastLimits),
+                password, fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PROMOTED, second.safetyBackupStatus)
+            val newest = second.safetyBackup!!.file.readBytes()
+            // Crash after both renames for the second restore, before cleaning the first pair.
+            older.forEach { (name, bytes) -> File(safety, name).writeBytes(bytes) }
+            val restarted = FullLedgerBackupService(appContext(), db, cache, safety)
+            assertTrue(restarted.recoverPendingSafetyBackups())
+            val current = restarted.getLatestSafetyBackup()!!
+            assertTrue(newest.contentEquals(current.file.readBytes()))
+            assertTrue(current.metadataVerified)
+            assertEquals(500L, current.totals.activeAccountsBalanceMinor)
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            restarted.confirmRestore(restarted.prepareRestorePreview(current.file, password, fastLimits),
+                password, fastLimits)
+            assertEquals(expected, captureFullState(db))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+        }
+    }
+
+    @Test
     fun restartRecoveryDeletesUncommittedPendingPreservesExistingLatestAndNeverDeletesSoleSktb() = runTest {
         val srcDb = newInMemoryDb()
         val liveDb = newInMemoryDb()

@@ -1238,12 +1238,18 @@ class FullLedgerBackupService(
         }
 
         // 2. Promote the newest committed pending-safety-* (process died AFTER Room commit).
+        // A process may die after BOTH renames but before cleanup. A lingering pair
+        // from an older generation must never replace this generation's rollback.
+        val latestMeta = parseSafetyMetaFile(finalMetaFile)
+        if (latestMeta != null && latestMeta.expectedTargetGeneration == currentGeneration &&
+            matchesSktbFile(finalSktbFile, latestMeta)
+        ) {
+            cleanupStalePendingFilesAfterPromotion()
+            return
+        }
         val committedCandidates = parsedPendingMetas
-            .filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
-            .sortedWith(
-                compareByDescending<ParsedSafetyMeta> { it.expectedTargetGeneration ?: Long.MIN_VALUE }
-                    .thenByDescending { it.createdAtEpochMs },
-            )
+            .filter { it.expectedTargetGeneration == currentGeneration }
+            .sortedByDescending { it.createdAtEpochMs }
 
         var promotedSuccessfully = false
         for (meta in committedCandidates) {
@@ -1282,7 +1288,6 @@ class FullLedgerBackupService(
         }
 
         // Only clean orphaned pending files if latest-safety-backup.* is already a valid consistent pair.
-        val latestMeta = parseSafetyMetaFile(finalMetaFile)
         if (latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)) {
             for (meta in committedCandidates) {
                 val pendingSktb = pendingSktbFileFor(meta)
@@ -1309,8 +1314,13 @@ class FullLedgerBackupService(
 
         // 1. Prefer any committed pending-safety-* whose promotion could not finish yet,
         // ensuring .sktb and .meta.json are always cryptographically paired.
+        val latestMeta = parseSafetyMetaFile(finalMetaFile)
+        val validLatest = latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)
         val committedPending = if (currentGeneration != null) {
-            allPendingMetas.filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
+            allPendingMetas.filter {
+                it.expectedTargetGeneration == currentGeneration &&
+                    !(validLatest && latestMeta?.expectedTargetGeneration == currentGeneration)
+            }
         } else {
             emptyList()
         }
@@ -1359,8 +1369,7 @@ class FullLedgerBackupService(
         }
 
         // 2. Standard promoted latest-safety-backup.sktb + latest-safety-backup.meta.json pair.
-        val latestMeta = parseSafetyMetaFile(finalMetaFile)
-        if (latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)) {
+        if (latestMeta != null && validLatest) {
             return SafetyBackupInfo(
                 file = finalSktbFile,
                 createdAtEpochMs = latestMeta.createdAtEpochMs,
@@ -1383,9 +1392,10 @@ class FullLedgerBackupService(
             )
         }
 
-        // If DB could not be read and no latest exists, still surface a valid pending .sktb rather than hiding the sole copy.
-        if (currentGeneration == null) {
-            for (meta in allPendingMetas) {
+        // Last resort when the latest file is absent. Keep an older committed
+        // pair accessible without promoting it over this generation's backup.
+        for (meta in allPendingMetas) {
+            if (currentGeneration == null || (meta.expectedTargetGeneration ?: Long.MAX_VALUE) < currentGeneration) {
                 val pendingSktb = pendingSktbFileFor(meta)
                 if (pendingSktb != null && matchesSktbFile(pendingSktb, meta)) {
                     return SafetyBackupInfo(
