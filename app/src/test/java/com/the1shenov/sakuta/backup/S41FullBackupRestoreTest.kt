@@ -3,6 +3,9 @@ package com.the1shenov.sakuta.backup
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelChildren
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.the1shenov.sakuta.data.DraftEntity
@@ -1374,6 +1377,111 @@ class S41FullBackupRestoreTest {
             liveDb.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreDecisionKeepsRoomSafetyAndViewModelInSync() = runBlocking {
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val source = newInMemoryDb(direct = true)
+        val live = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("restore-decision-")
+        val safety = newTempCacheDir("restore-decision-safety-")
+        val incoming = File(cache, "incoming.sktb")
+        val password = "synthetic-restore-test".toCharArray()
+        class Barrier {
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            fun pause() {
+                entered.complete(Unit)
+                check(release.await(20, TimeUnit.SECONDS))
+            }
+        }
+        val staged = Barrier()
+        val hashing = Barrier()
+        val deciding = Barrier()
+        val applying = Barrier()
+        try {
+            populateRichLedger(source)
+            val expected = captureFullState(source)
+            FullLedgerBackupService(appContext(), source, cache, safety)
+                .exportToFile(incoming, password, limits = fastLimits)
+            val seed = FullLedgerBackupService(appContext(), live, cache, safety)
+            val repo = LedgerRepository(live)
+            repo.createAccount("seed", Account("old", "До", AccountKind.CASH,
+                openingMinor = 9900L, openingOn = LocalDate.of(2026, 4, 1)))
+            seed.confirmRestore(seed.prepareRestorePreview(incoming, password, limits = fastLimits),
+                password, limits = fastLimits)
+            val previous = safety.listFiles()!!.associate { it.name to it.readBytes() }
+            assertTrue(previous.size >= 2)
+            repo.recordIncome(commandId = "before", operationId = "extra", accountId = "acc_mbank",
+                amountMinor = 8800L, occurredOn = LocalDate.of(2026, 4, 10), note = "До замены")
+            val draft = DraftEntity(id = "keep", kind = OperationKind.EXPENSE.name, amountRaw = "17",
+                accountId = "acc_mbank", targetAccountId = null, categoryId = null, occurredOn = "2026-04-10",
+                note = "Черновик", feeRaw = "", updatedAtEpochMs = 5000L)
+            live.draftDao().upsert(draft)
+            val before = captureFullState(live)
+            val dataset = live.datasetDao().get()!!
+            val receipts = countRows(live, "receipts")
+            assertTrue(receipts > 0)
+
+            val service = FullLedgerBackupService(appContext(), live, cache, safety,
+                beforeApplyRestoreHook = staged::pause,
+                onSafetyHashChunk = hashing::pause,
+                beforeRestoreDecision = deciding::pause,
+                afterRestoreDecision = applying::pause)
+            val vm = BackupViewModel(service, { null }, { incoming.inputStream() }, { incoming.name })
+            vm.onRestoreFileSelected(Uri.parse("content://test/restore.sktb"))
+            vm.onRestorePasswordChange(String(password))
+            vm.startRestorePreview()
+            withTimeout(30_000) { vm.state.first { !it.isBusy && it.restorePreview != null } }
+
+            // Retry the same preview. Previously released barriers remain open.
+            for (barrier in listOf(staged, hashing, deciding)) {
+                vm.confirmRestore()
+                withTimeout(30_000) { barrier.entered.await() }
+                assertTrue(vm.state.value.canCancelActiveOperation)
+                assertTrue(vm.cancelActiveOperation())
+                assertFalse(vm.state.value.canCancelActiveOperation)
+                barrier.release.countDown()
+                val cancelled = withTimeout(30_000) { vm.state.first { !it.isBusy } }
+                assertTrue(cancelled.statusMessage.orEmpty().contains("не изменены"))
+                assertNull(cancelled.lastRestoreResult)
+                assertEquals(dataset, live.datasetDao().get())
+                assertEquals(before, captureFullState(live))
+                assertEquals(draft, live.draftDao().getById("keep"))
+                assertEquals(receipts, countRows(live, "receipts"))
+                assertEquals(previous.keys, safety.list()!!.toSet())
+                previous.forEach { (name, bytes) -> assertTrue(bytes.contentEquals(File(safety, name).readBytes())) }
+            }
+
+            vm.confirmRestore()
+            withTimeout(30_000) { applying.entered.await() }
+            assertFalse(vm.state.value.canCancelActiveOperation)
+            assertFalse(vm.cancelActiveOperation())
+            assertFalse(vm.onScreenClosed())
+            vm.confirmRestore()
+            assertEquals(BackupProgressPhase.APPLYING_RESTORE, vm.state.value.progress?.phase)
+            vm.viewModelScope.coroutineContext.cancelChildren()
+            applying.release.countDown()
+            val result = withTimeout(30_000) { vm.state.first { !it.isBusy } }
+            assertTrue(result.statusMessage.orEmpty().contains("успешно восстановлены"))
+            assertNull(result.errorMessage)
+            assertEquals(dataset.generation + 1L, result.lastRestoreResult!!.newGeneration)
+            assertEquals(dataset.generation + 1L, live.datasetDao().get()!!.generation)
+            assertEquals(expected, captureFullState(live))
+            assertNull(live.draftDao().getById("keep"))
+            assertEquals(0, countRows(live, "receipts"))
+            val rollback = service.prepareRestorePreview(result.latestSafetyBackup!!.file, password, limits = fastLimits)
+            seed.confirmRestore(rollback, password, limits = fastLimits)
+            assertEquals(before, captureFullState(live))
+        } finally {
+            listOf(staged, hashing, deciding, applying).forEach { it.release.countDown() }
+            live.close()
+            source.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+            Dispatchers.resetMain()
         }
     }
 

@@ -44,12 +44,14 @@ enum class BackupProgressPhase {
     PARSING,
     VERIFYING_TEMP_DB,
     CREATING_SAFETY_BACKUP,
+    VERIFYING_SAFETY_BACKUP,
+    CANCELLING_RESTORE,
     APPLYING_RESTORE,
     COMPLETED,
     ;
 
     val isCancellable: Boolean
-        get() = this != APPLYING_RESTORE && this != COMPLETED
+        get() = this != CANCELLING_RESTORE && this != APPLYING_RESTORE && this != COMPLETED
 }
 
 data class BackupProgress(
@@ -157,6 +159,9 @@ class FullLedgerBackupService(
     private val clockEpochMs: () -> Long = System::currentTimeMillis,
     private val freeSpaceProvider: FreeSpaceProvider = FreeSpaceProvider { dir -> dir.usableSpace },
     internal val fileMover: (File, File) -> Unit = Companion::defaultMoveAtomicallyOrReplace,
+    internal val onSafetyHashChunk: (() -> Unit)? = null,
+    internal val beforeRestoreDecision: (() -> Unit)? = null,
+    internal val afterRestoreDecision: (() -> Unit)? = null,
     internal val beforeApplyRestoreHook: (() -> Unit)? = null,
 ) {
 
@@ -491,6 +496,7 @@ class FullLedgerBackupService(
         limits: BackupLimits = BackupLimits(),
         onProgress: (BackupProgress) -> Unit = {},
         isCancelled: () -> Boolean = { false },
+        tryBeginApply: () -> Boolean = { true },
     ): RestoreResult {
         if (safetyBackupPassword.isEmpty()) {
             throw SafetyBackupFailedException("Пароль страховочной копии не может быть пустым")
@@ -532,24 +538,24 @@ class FullLedgerBackupService(
             throw t
         }
 
-        // Block 2 (non-cancellable): verify pending safety integrity + atomic DB replacement +
-        // promote pending-safety-* -> latest-safety-backup.*.
-        // Uses suspendCoroutine (resumeWith, not resumeCancellableWith) so even if the caller's Job
-        // is cancelled during APPLYING_RESTORE, the transaction completes and returns RestoreResult
-        // instead of swallowing it with JobCancellationException.
+        // The worker must deliver the real commit outcome even after caller Job.cancel().
+        // Until tryBeginApply wins, poll the ORIGINAL caller's Job as well as the UI flag.
+        val checkCaller = cancelChecker(isCancelled)
         return suspendCoroutine { cont ->
             CoroutineScope(Dispatchers.IO + NonCancellable).launch {
                 val outcome = try {
                     runCatching {
-                        beforeApplyRestoreHook?.invoke()
-
-                        // Verify the exact staged pending .sktb + .meta.json (ID, size, SHA-256,
-                        // expected generation) BEFORE starting any destructive DB write.
-                        verifyPendingSafetyBeforeApply(pendingSafety)
-
-                        onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
-
                         val committed = try {
+                            checkCaller()
+                            onProgress(BackupProgress(BackupProgressPhase.VERIFYING_SAFETY_BACKUP))
+                            beforeApplyRestoreHook?.invoke()
+                            verifyPendingSafetyBeforeApply(pendingSafety, checkCaller)
+                            checkCaller()
+                            beforeRestoreDecision?.invoke()
+                            if (!tryBeginApply()) throw CancellationException("Восстановление отменено")
+                            onProgress(BackupProgress(BackupProgressPhase.APPLYING_RESTORE))
+                            afterRestoreDecision?.invoke()
+
                             db.withTransaction {
                                 val existingDataset = db.datasetDao().get()
                                 val liveDataset = existingDataset ?: DatasetEntity(
@@ -624,7 +630,8 @@ class FullLedgerBackupService(
                             safetyBackupStatus = promotionOutcome.status,
                             safetyBackupWarning = promotionOutcome.warning,
                         )
-                        onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
+                        // A failing progress observer cannot undo the committed transaction.
+                        runCatching { onProgress(BackupProgress(BackupProgressPhase.COMPLETED)) }
                         finalResult
                     }
                 } finally {
@@ -1075,7 +1082,8 @@ class FullLedgerBackupService(
         }
     }
 
-    private fun verifyPendingSafetyBeforeApply(pendingSafety: PendingSafetyBackup) {
+    private fun verifyPendingSafetyBeforeApply(pendingSafety: PendingSafetyBackup, checkCancel: () -> Unit) {
+        checkCancel()
         val sktb = pendingSafety.sktbFile
         val meta = pendingSafety.metaFile
         val valid = sktb.isFile &&
@@ -1088,7 +1096,12 @@ class FullLedgerBackupService(
                     parsed.sktbSizeBytes == pendingSafety.sktbSizeBytes &&
                     parsed.sktbSha256 != null &&
                     parsed.sktbSha256.equals(pendingSafety.sktbSha256, ignoreCase = true) &&
-                    runCatching { computeFileSha256Hex(sktb) }.getOrNull()
+                    runCatching {
+                        computeFileSha256Hex(sktb) {
+                            onSafetyHashChunk?.invoke()
+                            checkCancel()
+                        }
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                         ?.equals(pendingSafety.sktbSha256, ignoreCase = true) == true
             }
         if (!valid) {
@@ -1479,13 +1492,14 @@ class FullLedgerBackupService(
         }.getOrDefault(false)
     }
 
-    private fun computeFileSha256Hex(file: File): String {
+    private fun computeFileSha256Hex(file: File, checkCancel: () -> Unit = {}): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered(64 * 1024).use { input ->
             val buf = ByteArray(64 * 1024)
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
+                checkCancel()
                 digest.update(buf, 0, n)
             }
         }

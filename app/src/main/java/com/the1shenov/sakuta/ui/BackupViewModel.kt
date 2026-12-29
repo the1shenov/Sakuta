@@ -11,6 +11,7 @@ import com.the1shenov.sakuta.backup.BackupErrorCode
 import com.the1shenov.sakuta.backup.BackupException
 import com.the1shenov.sakuta.backup.BackupExportResult
 import com.the1shenov.sakuta.backup.BackupProgress
+import com.the1shenov.sakuta.backup.BackupProgressPhase
 import com.the1shenov.sakuta.backup.FullLedgerBackupService
 import com.the1shenov.sakuta.backup.RestorePreview
 import com.the1shenov.sakuta.backup.RestoreResult
@@ -552,8 +553,14 @@ class BackupViewModel(
                 val result = backupService.confirmRestore(
                     preview = preview,
                     safetyBackupPassword = safetyPassword,
-                    onProgress = { p -> _state.update { it.copy(progress = p) } },
+                    onProgress = { p ->
+                        _state.update {
+                            if (it.progress?.phase == BackupProgressPhase.CANCELLING_RESTORE) it
+                            else it.copy(progress = p)
+                        }
+                    },
                     isCancelled = { cancelRequested.get() },
+                    tryBeginApply = { decideRestore(BackupProgressPhase.APPLYING_RESTORE) },
                 )
                 clearPendingRestorePassword()
                 // Do NOT call any cancellable suspending function here: confirmRestore already
@@ -633,14 +640,29 @@ class BackupViewModel(
         }
     }
 
-    fun cancelActiveOperation() {
-        val current = _state.value
-        if (current.isBusy && !current.canCancelActiveOperation) {
-            return
+    // Both the IO worker and navigation compete for the same immutable UI state.
+    // Once a decision wins, neither a stale click nor a second confirmation can reverse it.
+    private fun decideRestore(phase: BackupProgressPhase): Boolean {
+        while (true) {
+            val current = _state.value
+            if (current.activeOperation != BackupOperationKind.CONFIRM_RESTORE ||
+                !current.canCancelActiveOperation
+            ) return false
+            if (_state.compareAndSet(current, current.copy(progress = BackupProgress(phase)))) return true
         }
+    }
+
+    fun cancelActiveOperation(): Boolean {
+        val current = _state.value
+        if (!current.isBusy) return true
+        if (!current.canCancelActiveOperation) return false
+        if (current.activeOperation == BackupOperationKind.CONFIRM_RESTORE &&
+            !decideRestore(BackupProgressPhase.CANCELLING_RESTORE)
+        ) return false
         cancelRequested.set(true)
         activeJob?.cancel()
         clearPasswordsInState()
+        return true
     }
 
     fun clearPreview() {
@@ -656,11 +678,8 @@ class BackupViewModel(
         }
     }
 
-    fun onScreenClosed() {
-        if (_state.value.isBusy && !_state.value.canCancelActiveOperation) {
-            return
-        }
-        cancelActiveOperation()
+    fun onScreenClosed(): Boolean {
+        if (!cancelActiveOperation()) return false
         clearPendingRestorePassword()
         _state.update {
             it.copy(
@@ -677,6 +696,7 @@ class BackupViewModel(
                 statusMessage = null,
             )
         }
+        return true
     }
 
     override fun onCleared() {

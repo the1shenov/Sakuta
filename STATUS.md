@@ -26,6 +26,8 @@
 - **Версия и документация:** `version.properties` (`0.1.1` / `6`), `CHANGELOG.md`, `STATUS.md`.
 
 ## 4. Тесты и проверки
+- Доработка P2 на Android ARM64 (com.ce.ide), исходный HEAD 811ffdd. Чистая копия по git.statusMatrix. Локально `sh gradlew --version` завершился с кодом 1, JDK и SDK отсутствуют.
+- В FullLedgerBackupService проверка файла прерывается по блокам. BackupViewModel атомарно выбирает отмену или применение. BackupRestoreScreen и MainActivity учитывают решение при закрытии. В S41FullBackupRestoreTest добавлены четыре барьера для отмены и повторного подтверждения с проверкой Room, страховки и UI.
 - Ожидают подтверждения прогона в GitHub Actions CI на ветке `fix/0.1.1-backup-ui`.
 - Добавлены регрессионные тесты в `S41FullBackupRestoreTest.kt` (барьер без sleep, исчезновение/подмена `pending`, сценарий Redmi 22 → 122 → 22 → откат) и Compose UI-тесты `Sakuta011UiTest.kt`.
 

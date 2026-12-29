@@ -1156,7 +1156,11 @@ private fun BackupProgressCard(
                 }
             } else {
                 Text(
-                    text = "Выполняется атомарная запись — дождитесь завершения.",
+                    text = when (progress?.phase) {
+                        BackupProgressPhase.CANCELLING_RESTORE -> "Дождитесь завершения отмены."
+                        BackupProgressPhase.APPLYING_RESTORE -> "Идёт замена данных. Отмена недоступна."
+                        else -> "Дождитесь завершения операции."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.tertiaryText,
                 )
@@ -1253,6 +1257,8 @@ private fun progressPhaseLabel(phase: BackupProgressPhase?): String = when (phas
     BackupProgressPhase.PARSING -> "Разбор и валидация снимка…"
     BackupProgressPhase.VERIFYING_TEMP_DB -> "Проверка целостности во временной базе…"
     BackupProgressPhase.CREATING_SAFETY_BACKUP -> "Создание страховочной копии…"
+    BackupProgressPhase.VERIFYING_SAFETY_BACKUP -> "Проверка страховочной копии…"
+    BackupProgressPhase.CANCELLING_RESTORE -> "Отмена восстановления…"
     BackupProgressPhase.APPLYING_RESTORE -> "Атомарная замена данных…"
     BackupProgressPhase.COMPLETED -> "Завершено"
     null -> "Подготовка…"

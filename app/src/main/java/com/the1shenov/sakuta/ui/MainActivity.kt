@@ -181,8 +181,7 @@ private fun SakutaRoot(
     }
 
     val closeBackupScreen: () -> Unit = {
-        if (backupState.canCancelActiveOperation) {
-            backupVm.onScreenClosed()
+        if (backupVm.onScreenClosed()) {
             overlay = OverlayRoute.SETTINGS
         }
     }
@@ -253,7 +252,7 @@ private fun SakutaRoot(
                 onStartRestorePreview = backupVm::startRestorePreview,
                 onConfirmRestore = backupVm::confirmRestore,
                 onClearPreview = backupVm::clearPreview,
-                onCancelOperation = backupVm::cancelActiveOperation,
+                onCancelOperation = { backupVm.cancelActiveOperation() },
                 onSelectSafetyBackupForRestore = backupVm::selectSafetyBackupForRestore,
                 onRequestExportSafetyBackup = {
                     exportSafetyBackupLauncher.launch(backupVm.defaultSafetyExportFileName())
