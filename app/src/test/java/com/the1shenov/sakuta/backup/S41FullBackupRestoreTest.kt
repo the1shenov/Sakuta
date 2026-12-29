@@ -1,6 +1,7 @@
 package com.the1shenov.sakuta.backup
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -54,6 +55,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -1507,6 +1509,323 @@ class S41FullBackupRestoreTest {
             db.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun promotionFailureBeforeFirstRenameReportsPartialSuccessPreservesPendingAndRecoversOnRestart() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-fail1-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-fail1-safety-")
+        val backupFile = File(cacheDir, "incoming.sktb")
+        val password = "Fail-Before-First-Rename!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            val liveRepo = LedgerRepository(liveDb)
+            liveRepo.createAccount(
+                "live_c1",
+                Account("live_acc", "До сбоя #1", AccountKind.MBANK, openingMinor = 444_000L, openingOn = LocalDate.of(2026, 5, 1), isPrimary = true),
+            )
+            val preRestoreState = captureFullState(liveDb)
+
+            val failingService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                fileMover = { src, dst ->
+                    throw IOException("Injected failure before first rename: ${src.name} -> ${dst.name}")
+                },
+            )
+
+            val preview = failingService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val res = failingService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+
+            // 1. DB restored, promotion reported as PENDING_PROMOTION with explicit warning.
+            assertEquals(2L, res.newGeneration)
+            assertEquals(SafetyBackupPromotionStatus.PENDING_PROMOTION, res.safetyBackupStatus)
+            assertNotNull(res.safetyBackupWarning)
+            assertTrue(res.safetyBackupWarning!!.contains("Данные восстановлены"))
+            assertNotNull(res.safetyBackup)
+            assertTrue(res.safetyBackup!!.isPendingPromotion)
+            assertTrue(res.safetyBackup!!.metadataVerified)
+            assertTrue(res.safetyBackup!!.file.name.startsWith(FullLedgerBackupService.PENDING_SAFETY_PREFIX))
+            assertEquals(444_000L, res.safetyBackup!!.totals.activeAccountsBalanceMinor)
+
+            // 2. Even before restart (and while fileMover still fails), getLatestSafetyBackup() & export work!
+            val availableBeforeRestart = failingService.getLatestSafetyBackup()
+            assertNotNull(availableBeforeRestart)
+            assertEquals(444_000L, availableBeforeRestart!!.totals.activeAccountsBalanceMinor)
+            assertTrue(availableBeforeRestart.isPendingPromotion)
+            val exported = ByteArrayOutputStream()
+            val exportedLen = failingService.exportSafetyBackupToStream(exported)
+            assertEquals(availableBeforeRestart.file.length(), exportedLen)
+            assertTrue(exportedLen > BackupContainer.HEADER_BYTES)
+
+            // 3. Simulate process restart after Room commit: fresh service with working fileMover.
+            val restartedService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            assertTrue(FullLedgerBackupService.hasPendingSafetyFiles(safetyDir))
+            assertTrue(restartedService.recoverPendingSafetyBackups())
+
+            // Pending files promoted cleanly to latest-safety-backup.*; no pending-* left behind.
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safetyDir))
+            val recovered = restartedService.getLatestSafetyBackup()
+            assertNotNull(recovered)
+            assertFalse(recovered!!.isPendingPromotion)
+            assertTrue(recovered.metadataVerified)
+            assertEquals(FullLedgerBackupService.SAFETY_BACKUP_FILE_NAME, recovered.file.name)
+            assertEquals(444_000L, recovered.totals.activeAccountsBalanceMinor)
+
+            // 4. Rollback from recovered safety backup restores exact pre-restore DB state.
+            val rbPreview = restartedService.prepareRestorePreview(recovered.file, password, limits = fastLimits)
+            restartedService.confirmRestore(rbPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(preRestoreState, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun promotionFailureBetweenTwoRenamesKeepsSktbAndMetaConsistentAndRecoversOnRestart() = runTest {
+        val backupADb = newInMemoryDb()
+        val backupBDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-fail2-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-fail2-safety-")
+        val backupAFile = File(cacheDir, "backup-a.sktb")
+        val backupBFile = File(cacheDir, "backup-b.sktb")
+        val password = "Fail-Between-Two-Renames!".toCharArray()
+
+        try {
+            // Backup A
+            LedgerRepository(backupADb).createAccount(
+                "a_c1",
+                Account("acc_a", "Счёт A", AccountKind.CASH, openingMinor = 111_000L, openingOn = LocalDate.of(2026, 1, 1)),
+            )
+            FullLedgerBackupService(appContext(), backupADb, cacheDir, safetyDir)
+                .exportToFile(backupAFile, password, limits = fastLimits)
+
+            // Backup B
+            LedgerRepository(backupBDb).createAccount(
+                "b_c1",
+                Account("acc_b", "Счёт B", AccountKind.MBANK, openingMinor = 222_000L, openingOn = LocalDate.of(2026, 2, 1)),
+            )
+            FullLedgerBackupService(appContext(), backupBDb, cacheDir, safetyDir)
+                .exportToFile(backupBFile, password, limits = fastLimits)
+
+            // Live DB initially holds State 0 (balance 500_000)
+            LedgerRepository(liveDb).createAccount(
+                "s0_c1",
+                Account("acc_0", "Исходный 0", AccountKind.MBANK, openingMinor = 500_000L, openingOn = LocalDate.of(2026, 3, 1)),
+            )
+            val normalService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            // First restore (to Backup A) succeeds -> State 0 (500_000) becomes latest-safety-backup.*
+            val p1 = normalService.prepareRestorePreview(backupAFile, password, limits = fastLimits)
+            normalService.confirmRestore(p1, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(500_000L, normalService.getLatestSafetyBackup()!!.totals.activeAccountsBalanceMinor)
+
+            // Now live DB holds State A (balance 111_000). Capture it before restoring Backup B.
+            val stateABeforeSecondRestore = captureFullState(liveDb)
+
+            // Second restore (to Backup B): first rename (.sktb -> latest.sktb) succeeds,
+            // second rename (.meta.json -> latest.meta.json) FAILS!
+            val failOnMetaRenameService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                fileMover = { src, dst ->
+                    if (dst.name == FullLedgerBackupService.SAFETY_BACKUP_META_FILE_NAME) {
+                        throw IOException("Injected failure between .sktb and .meta.json renames")
+                    }
+                    FullLedgerBackupService.defaultMoveAtomicallyOrReplace(src, dst)
+                },
+            )
+            val p2 = failOnMetaRenameService.prepareRestorePreview(backupBFile, password, limits = fastLimits)
+            val res2 = failOnMetaRenameService.confirmRestore(p2, safetyBackupPassword = password, limits = fastLimits)
+
+            // 1. Partial success reported; safetyBackup points to final .sktb paired with State A metadata (111_000, NOT stale 500_000!).
+            assertEquals(SafetyBackupPromotionStatus.PENDING_PROMOTION, res2.safetyBackupStatus)
+            assertNotNull(res2.safetyBackupWarning)
+            assertNotNull(res2.safetyBackup)
+            assertEquals(FullLedgerBackupService.SAFETY_BACKUP_FILE_NAME, res2.safetyBackup!!.file.name)
+            assertEquals(111_000L, res2.safetyBackup!!.totals.activeAccountsBalanceMinor)
+            assertTrue(res2.safetyBackup!!.isPendingPromotion)
+            assertTrue(res2.safetyBackup!!.metadataVerified)
+
+            // 2. Even before restart (while meta rename still fails), getLatestSafetyBackup() MUST NOT return stale 500_000 meta!
+            val consistentBeforeRestart = failOnMetaRenameService.getLatestSafetyBackup()
+            assertNotNull(consistentBeforeRestart)
+            assertEquals(111_000L, consistentBeforeRestart!!.totals.activeAccountsBalanceMinor)
+            assertTrue(consistentBeforeRestart.isPendingPromotion)
+
+            // 3. Simulate process restart with working fileMover: recovery completes the second rename!
+            val restartedService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            assertTrue(restartedService.recoverPendingSafetyBackups())
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safetyDir))
+
+            val recovered = restartedService.getLatestSafetyBackup()
+            assertNotNull(recovered)
+            assertFalse(recovered!!.isPendingPromotion)
+            assertTrue(recovered.metadataVerified)
+            assertEquals(111_000L, recovered.totals.activeAccountsBalanceMinor)
+
+            // 4. Rollback using recovered pair restores exact State A (111_000)!
+            val rbPreview = restartedService.prepareRestorePreview(recovered.file, password, limits = fastLimits)
+            restartedService.confirmRestore(rbPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(stateABeforeSecondRestore, captureFullState(liveDb))
+        } finally {
+            backupADb.close()
+            backupBDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restartRecoveryDeletesUncommittedPendingPreservesExistingLatestAndNeverDeletesSoleSktb() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-restart-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-restart-safety-")
+        val backupFile = File(cacheDir, "backup.sktb")
+        val password = "Restart-Recovery-Password!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            // Create initial live state (balance 700_000) and restore once so latest-safety-backup.* exists.
+            LedgerRepository(liveDb).createAccount(
+                "init_c1",
+                Account("init_acc", "Сохранить при краше", AccountKind.MBANK, openingMinor = 700_000L, openingOn = LocalDate.of(2026, 6, 1)),
+            )
+            val preState = captureFullState(liveDb)
+            val service = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            val p1 = service.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val r1 = service.confirmRestore(p1, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(2L, r1.newGeneration)
+            val existingLatestBytes = service.getLatestSafetyBackup()!!.file.readBytes()
+
+            // Simulate crash AFTER staging pending-safety-* (expectedTargetGeneration = 3) BEFORE Room commit (DB still at gen = 2).
+            val uncommittedSktb = File(safetyDir, "${FullLedgerBackupService.PENDING_SAFETY_PREFIX}uncommitted.sktb")
+                .apply { writeBytes(backupFile.readBytes()) }
+            val uncommittedMeta = File(safetyDir, "${FullLedgerBackupService.PENDING_SAFETY_PREFIX}uncommitted.meta.json")
+                .apply {
+                    writeText(
+                        """{"schemaVersion":2,"safetyId":"uncommitted","createdAtEpochMs":9999999,"expectedTargetGeneration":3,"sktbSha256":"0000","sktbSizeBytes":${uncommittedSktb.length()},"counts":{"accounts":1,"categories":0,"operations":0,"postings":0,"importBatches":0,"importRows":0,"allocations":0,"reconciliations":0,"hasSettings":false},"totals":{"activeAccountsCount":1,"activeOperationsCount":0,"activeAccountsBalanceMinor":1,"allAccountsBalanceMinor":1}}""",
+                    )
+                }
+
+            val restarted = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            assertTrue(restarted.recoverPendingSafetyBackups())
+
+            // Uncommitted pending must be cleaned up, while existing latest (700_000) stays untouched!
+            assertFalse(uncommittedSktb.exists())
+            assertFalse(uncommittedMeta.exists())
+            val preserved = restarted.getLatestSafetyBackup()!!
+            assertEquals(700_000L, preserved.totals.activeAccountsBalanceMinor)
+            assertTrue(existingLatestBytes.contentEquals(preserved.file.readBytes()))
+
+            // Edge case: even if latest-safety-backup.meta.json disappears, never delete the sole .sktb!
+            val latestMetaFile = File(safetyDir, FullLedgerBackupService.SAFETY_BACKUP_META_FILE_NAME)
+            assertTrue(latestMetaFile.delete())
+            val soleCopy = restarted.getLatestSafetyBackup()
+            assertNotNull("Sole surviving .sktb must still be surfaced for rollback/export", soleCopy)
+            assertFalse(soleCopy!!.metadataVerified)
+            assertTrue(soleCopy.file.exists())
+
+            // Rollback from sole surviving .sktb still restores exact preState!
+            val rbPreview = restarted.prepareRestorePreview(soleCopy.file, password, limits = fastLimits)
+            restarted.confirmRestore(rbPreview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(preState, captureFullState(liveDb))
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun backupViewModelShowsPartialSuccessWarningWithoutFalseConfirmationOnPromotionFailure() = runBlocking {
+        val mainDispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        Dispatchers.setMain(mainDispatcher)
+        val srcDb = newInMemoryDb(direct = true)
+        val liveDb = newInMemoryDb(direct = true)
+        val cacheDir = newTempCacheDir("sakuta-s41-vm-partial-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-vm-partial-safety-")
+        val backupFile = File(cacheDir, "vm-incoming.sktb")
+        val password = "VM-Partial-Success-2026!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            LedgerRepository(liveDb).createAccount(
+                "vm_c1",
+                Account("vm_acc", "Счёт до VM отката", AccountKind.CASH, openingMinor = 88_000L, openingOn = LocalDate.of(2026, 7, 1)),
+            )
+
+            val failingService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                fileMover = { _, _ -> throw IOException("Simulated promotion IO failure") },
+            )
+
+            val exportedBytes = ByteArrayOutputStream()
+            val fakeUri = Uri.parse("content://com.the1shenov.sakuta.test/backup.sktb")
+            val vm = BackupViewModel(
+                backupService = failingService,
+                openOutputStream = { exportedBytes },
+                openInputStream = { backupFile.inputStream() },
+                resolveDisplayName = { "vm-incoming.sktb" },
+                deleteDocument = { true },
+            )
+
+            vm.onRestoreFileSelected(fakeUri)
+            vm.onRestorePasswordChange(String(password))
+            vm.startRestorePreview()
+            withTimeout(30_000) { vm.state.first { !it.isBusy && it.restorePreview != null } }
+
+            vm.confirmRestore()
+            withTimeout(30_000) { vm.state.first { !it.isBusy && it.lastRestoreResult != null } }
+
+            val stateAfter = vm.state.value
+            // Must NOT show false success message!
+            assertNull("Must not show false confirmation when promotion failed", stateAfter.statusMessage)
+            assertNotNull("Must show explicit partial-success warning", stateAfter.errorMessage)
+            assertTrue(stateAfter.errorMessage!!.contains("Данные восстановлены"))
+            assertNotNull("Surviving safety backup must remain available in UI state", stateAfter.latestSafetyBackup)
+            assertTrue(stateAfter.latestSafetyBackup!!.isPendingPromotion)
+
+            // User can immediately export the surviving pending safety backup from ViewModel.
+            vm.exportSafetyBackup(fakeUri)
+            withTimeout(10_000) { vm.state.first { !it.isBusy && it.statusMessage != null } }
+            assertEquals(stateAfter.latestSafetyBackup!!.file.length().toInt(), exportedBytes.size())
+
+            // User can immediately select the surviving safety backup for rollback.
+            vm.selectSafetyBackupForRestore()
+            assertEquals(stateAfter.latestSafetyBackup!!.file, vm.state.value.selectedSafetyFile)
+        } finally {
+            srcDb.close()
+            liveDb.close()
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+            Dispatchers.resetMain()
         }
     }
 

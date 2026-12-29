@@ -16,6 +16,7 @@ import com.the1shenov.sakuta.backup.RestorePreview
 import com.the1shenov.sakuta.backup.RestoreResult
 import com.the1shenov.sakuta.backup.SafetyBackupFailedException
 import com.the1shenov.sakuta.backup.SafetyBackupInfo
+import com.the1shenov.sakuta.backup.SafetyBackupPromotionStatus
 import com.the1shenov.sakuta.domain.GenerationMismatchException
 import com.the1shenov.sakuta.domain.StaleRevisionException
 import kotlinx.coroutines.CancellationException
@@ -277,6 +278,7 @@ class BackupViewModel(
 
     fun exportSafetyBackup(destinationUri: Uri) {
         if (_state.value.isBusy) return
+        val sourceFile = _state.value.latestSafetyBackup?.file
         cancelRequested.set(false)
         _state.update {
             it.copy(
@@ -295,6 +297,7 @@ class BackupViewModel(
                     out.use { stream ->
                         backupService.exportSafetyBackupToStream(
                             outputStream = stream,
+                            sourceFile = sourceFile,
                             isCancelled = { cancelRequested.get() },
                         )
                     }
@@ -553,9 +556,9 @@ class BackupViewModel(
                     isCancelled = { cancelRequested.get() },
                 )
                 clearPendingRestorePassword()
-                val latestSafety = result.safetyBackup ?: withContext(Dispatchers.IO) {
-                    runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
-                }
+                // Do NOT call any cancellable suspending function here: confirmRestore already
+                // resolved safetyBackup inside its NonCancellable block.
+                val promotedOk = result.safetyBackupStatus == SafetyBackupPromotionStatus.PROMOTED
                 _state.update {
                     it.copy(
                         activeOperation = null,
@@ -566,9 +569,18 @@ class BackupViewModel(
                         selectedSafetyFile = null,
                         selectedRestoreFileName = null,
                         lastRestoreResult = result,
-                        latestSafetyBackup = latestSafety,
-                        statusMessage = "Данные успешно восстановлены. Страховочная копия прежних данных сохранена.",
-                        errorMessage = null,
+                        latestSafetyBackup = result.safetyBackup,
+                        statusMessage = if (promotedOk) {
+                            "Данные успешно восстановлены. Страховочная копия прежних данных сохранена."
+                        } else {
+                            null
+                        },
+                        errorMessage = if (promotedOk) {
+                            null
+                        } else {
+                            result.safetyBackupWarning
+                                ?: "Данные восстановлены, но не удалось подтвердить сохранение страховочной копии."
+                        },
                     )
                 }
             } catch (_: CancellationException) {

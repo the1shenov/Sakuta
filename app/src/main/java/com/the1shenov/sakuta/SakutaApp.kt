@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
+import java.io.File
+
 class SakutaApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -39,6 +41,10 @@ class SakutaApp : Application() {
         super.onCreate()
         appScope.launch {
             runCatching { FullLedgerBackupService.cleanupOrphanedTempFiles(cacheDir) }
+            val safetyDir = File(filesDir, FullLedgerBackupService.SAFETY_BACKUP_DIR_NAME)
+            if (FullLedgerBackupService.hasPendingSafetyFiles(safetyDir)) {
+                runCatching { backupService.recoverPendingSafetyBackups() }
+            }
         }
     }
 }

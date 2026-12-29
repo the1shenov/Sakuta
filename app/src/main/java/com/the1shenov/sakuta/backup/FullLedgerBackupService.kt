@@ -27,6 +27,7 @@ import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Arrays
@@ -95,11 +96,19 @@ data class RestorePreview(
     internal val snapshot: FullLedgerSnapshot,
 )
 
+enum class SafetyBackupPromotionStatus {
+    PROMOTED,
+    PENDING_PROMOTION,
+    UNAVAILABLE,
+}
+
 data class SafetyBackupInfo(
     val file: File,
     val createdAtEpochMs: Long,
     val counts: SnapshotCounts,
     val totals: SnapshotTotals,
+    val isPendingPromotion: Boolean = false,
+    val metadataVerified: Boolean = true,
 )
 
 data class RestoreResult(
@@ -109,6 +118,8 @@ data class RestoreResult(
     val counts: SnapshotCounts,
     val totals: SnapshotTotals,
     val safetyBackup: SafetyBackupInfo? = null,
+    val safetyBackupStatus: SafetyBackupPromotionStatus = SafetyBackupPromotionStatus.PROMOTED,
+    val safetyBackupWarning: String? = null,
 )
 
 class SafetyBackupFailedException(
@@ -145,6 +156,7 @@ class FullLedgerBackupService(
     private val safetyBackupDir: File = File(context.filesDir, SAFETY_BACKUP_DIR_NAME),
     private val clockEpochMs: () -> Long = System::currentTimeMillis,
     private val freeSpaceProvider: FreeSpaceProvider = FreeSpaceProvider { dir -> dir.usableSpace },
+    internal val fileMover: (File, File) -> Unit = Companion::defaultMoveAtomicallyOrReplace,
 ) {
 
     fun defaultBackupFileName(epochMs: Long = clockEpochMs()): String =
@@ -153,56 +165,63 @@ class FullLedgerBackupService(
     fun cleanupOrphanedTempFiles(): Boolean =
         Companion.cleanupOrphanedTempFiles(cacheDir)
 
-    fun getLatestSafetyBackup(): SafetyBackupInfo? {
-        val sktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-        val metaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
-        if (!sktbFile.isFile || sktbFile.length() <= 0L || !metaFile.isFile) {
-            return null
+    /**
+     * Completes any interrupted `pending-safety-* -> latest-safety-backup.*` promotion after a
+     * committed Room restore, or removes uncommitted `pending-safety-*` files if the process died
+     * before Room commit. Never deletes a potentially sole surviving safety backup.
+     *
+     * Returns `false` if skipped because another backup/restore operation is currently active.
+     */
+    fun recoverPendingSafetyBackups(): Boolean {
+        return synchronized(tempOpsLock) {
+            if (activeTempOps > 0) {
+                return@synchronized false
+            }
+            recoverPendingSafetyBackupsLocked()
+            true
         }
-        return runCatching {
-            val json = JSONObject(metaFile.readText(StandardCharsets.UTF_8))
-            val createdAt = json.getLong("createdAtEpochMs")
-            val cObj = json.getJSONObject("counts")
-            val tObj = json.getJSONObject("totals")
-            SafetyBackupInfo(
-                file = sktbFile,
-                createdAtEpochMs = createdAt,
-                counts = SnapshotCounts(
-                    accounts = cObj.getInt("accounts"),
-                    categories = cObj.getInt("categories"),
-                    operations = cObj.getInt("operations"),
-                    postings = cObj.getInt("postings"),
-                    importBatches = cObj.getInt("importBatches"),
-                    importRows = cObj.getInt("importRows"),
-                    allocations = cObj.getInt("allocations"),
-                    reconciliations = cObj.getInt("reconciliations"),
-                    hasSettings = cObj.getBoolean("hasSettings"),
-                ),
-                totals = SnapshotTotals(
-                    activeAccountsCount = tObj.getInt("activeAccountsCount"),
-                    activeOperationsCount = tObj.getInt("activeOperationsCount"),
-                    activeAccountsBalanceMinor = tObj.getLong("activeAccountsBalanceMinor"),
-                    allAccountsBalanceMinor = tObj.getLong("allAccountsBalanceMinor"),
-                ),
-            )
-        }.getOrNull()
+    }
+
+    fun getLatestSafetyBackup(): SafetyBackupInfo? {
+        return synchronized(tempOpsLock) {
+            if (activeTempOps == 0) {
+                runCatching { recoverPendingSafetyBackupsLocked() }
+            }
+            val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrDefault(0L)
+            resolveLatestSafetyBackupLocked(currentGeneration)
+        }
     }
 
     fun deleteLatestSafetyBackup(): Boolean {
-        val sktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-        val metaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
-        val deletedSktb = if (sktbFile.exists()) sktbFile.delete() else false
-        val deletedMeta = if (metaFile.exists()) metaFile.delete() else false
-        return deletedSktb || deletedMeta
+        return synchronized(tempOpsLock) {
+            if (activeTempOps > 0) {
+                return@synchronized false
+            }
+            var deletedAny = false
+            val sktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+            val metaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+            if (sktbFile.exists() && sktbFile.delete()) deletedAny = true
+            if (metaFile.exists() && metaFile.delete()) deletedAny = true
+            val pendingFiles = runCatching {
+                safetyBackupDir.listFiles()?.filter { it.name.startsWith(PENDING_SAFETY_PREFIX) }.orEmpty()
+            }.getOrDefault(emptyList())
+            for (file in pendingFiles) {
+                if (file.delete()) deletedAny = true
+            }
+            deletedAny
+        }
     }
 
     suspend fun exportSafetyBackupToStream(
         outputStream: OutputStream,
+        sourceFile: File? = null,
         isCancelled: () -> Boolean = { false },
     ): Long = withContext(Dispatchers.IO) {
         val checkCancel = cancelChecker(isCancelled)
         checkCancel()
-        val sktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+        val sktbFile = sourceFile
+            ?: getLatestSafetyBackup()?.file
+            ?: File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
         if (!sktbFile.isFile || sktbFile.length() <= 0L) {
             throw BackupException(BackupErrorCode.INVALID_FORMAT, "Страховочная копия не найдена")
         }
@@ -484,9 +503,11 @@ class FullLedgerBackupService(
                     checkCancel()
 
                     onProgress(BackupProgress(BackupProgressPhase.CREATING_SAFETY_BACKUP))
+                    val expectedTargetGeneration = CheckedMoneyMath.addExact(preDataset.generation, 1L)
                     val staged = createVerifyAndStagePendingSafetyBackup(
                         liveSnapshot = currentLiveSnapshot,
                         safetyBackupPassword = safetyBackupPassword,
+                        expectedTargetGeneration = expectedTargetGeneration,
                         limits = limits,
                         checkCancel = checkCancel,
                     )
@@ -576,20 +597,16 @@ class FullLedgerBackupService(
                             }
 
                             // Promote pending-safety-* -> latest-safety-backup.* ONLY after successful commit.
-                            val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
-                            val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
-                            val promotedInfo = runCatching {
-                                moveAtomicallyOrReplace(pendingSafety.sktbFile, finalSktbFile)
-                                moveAtomicallyOrReplace(pendingSafety.metaFile, finalMetaFile)
-                                SafetyBackupInfo(
-                                    file = finalSktbFile,
-                                    createdAtEpochMs = pendingSafety.createdAtEpochMs,
-                                    counts = pendingSafety.counts,
-                                    totals = pendingSafety.totals,
-                                )
-                            }.getOrNull()
+                            val promotionOutcome = promotePendingSafetyBackup(
+                                pendingSafety = pendingSafety,
+                                committedGeneration = committed.newGeneration,
+                            )
 
-                            val finalResult = committed.copy(safetyBackup = promotedInfo)
+                            val finalResult = committed.copy(
+                                safetyBackup = promotionOutcome.safetyBackup,
+                                safetyBackupStatus = promotionOutcome.status,
+                                safetyBackupWarning = promotionOutcome.warning,
+                            )
                             onProgress(BackupProgress(BackupProgressPhase.COMPLETED))
                             finalResult
                         }
@@ -839,8 +856,12 @@ class FullLedgerBackupService(
     }
 
     private data class PendingSafetyBackup(
+        val safetyId: String,
         val sktbFile: File,
         val metaFile: File,
+        val expectedTargetGeneration: Long,
+        val sktbSha256: String,
+        val sktbSizeBytes: Long,
         val createdAtEpochMs: Long,
         val counts: SnapshotCounts,
         val totals: SnapshotTotals,
@@ -851,9 +872,27 @@ class FullLedgerBackupService(
         }
     }
 
+    private data class ParsedSafetyMeta(
+        val metaFile: File,
+        val safetyId: String?,
+        val createdAtEpochMs: Long,
+        val expectedTargetGeneration: Long?,
+        val sktbSha256: String?,
+        val sktbSizeBytes: Long?,
+        val counts: SnapshotCounts,
+        val totals: SnapshotTotals,
+    )
+
+    private data class PromotionOutcome(
+        val safetyBackup: SafetyBackupInfo?,
+        val status: SafetyBackupPromotionStatus,
+        val warning: String?,
+    )
+
     private fun createVerifyAndStagePendingSafetyBackup(
         liveSnapshot: FullLedgerSnapshot,
         safetyBackupPassword: CharArray,
+        expectedTargetGeneration: Long,
         limits: BackupLimits,
         checkCancel: () -> Unit,
     ): PendingSafetyBackup {
@@ -865,8 +904,9 @@ class FullLedgerBackupService(
 
         val plainTemp = File.createTempFile("sakuta-safety-staging-plain-", ".tmp", cacheDir)
         val token = "${createdAtEpochMs}-${UUID.randomUUID()}"
-        val pendingSktbFile = File(safetyBackupDir, "pending-safety-$token.sktb")
-        val pendingMetaFile = File(safetyBackupDir, "pending-safety-$token.meta.json")
+        val pendingSktbFile = File(safetyBackupDir, "$PENDING_SAFETY_PREFIX$token.sktb")
+        val pendingMetaFile = File(safetyBackupDir, "$PENDING_SAFETY_PREFIX$token.meta.json")
+        val pendingMetaTemp = File(safetyBackupDir, "$PENDING_SAFETY_PREFIX$token.meta.tmp")
         var succeeded = false
         try {
             limits.validateForEncrypt()
@@ -906,9 +946,17 @@ class FullLedgerBackupService(
                 throw SafetyBackupFailedException("Проверка страховочной копии не подтвердила размер данных")
             }
 
-            // Write metadata JSON (no password, no operation details) to pending meta file.
+            val sktbSha256 = computeFileSha256Hex(pendingSktbFile)
+            val sktbSizeBytes = pendingSktbFile.length()
+
+            // Write metadata JSON (no password, no operation details) atomically to pending meta file.
             val metaJson = JSONObject().apply {
+                put("schemaVersion", SAFETY_META_SCHEMA_VERSION)
+                put("safetyId", token)
                 put("createdAtEpochMs", createdAtEpochMs)
+                put("expectedTargetGeneration", expectedTargetGeneration)
+                put("sktbSha256", sktbSha256)
+                put("sktbSizeBytes", sktbSizeBytes)
                 put(
                     "counts",
                     JSONObject().apply {
@@ -933,13 +981,18 @@ class FullLedgerBackupService(
                     },
                 )
             }.toString()
-            pendingMetaFile.writeText(metaJson, StandardCharsets.UTF_8)
+            pendingMetaTemp.writeText(metaJson, StandardCharsets.UTF_8)
+            defaultMoveAtomicallyOrReplace(pendingMetaTemp, pendingMetaFile)
 
             checkCancel()
             succeeded = true
             return PendingSafetyBackup(
+                safetyId = token,
                 sktbFile = pendingSktbFile,
                 metaFile = pendingMetaFile,
+                expectedTargetGeneration = expectedTargetGeneration,
+                sktbSha256 = sktbSha256,
+                sktbSizeBytes = sktbSizeBytes,
                 createdAtEpochMs = createdAtEpochMs,
                 counts = snapshotToSave.counts,
                 totals = snapshotToSave.totals,
@@ -957,11 +1010,370 @@ class FullLedgerBackupService(
             throw SafetyBackupFailedException("Не удалось создать или проверить страховочную копию: ${t.message}", t)
         } finally {
             plainTemp.delete()
+            runCatching { if (pendingMetaTemp.exists()) pendingMetaTemp.delete() }
             if (!succeeded) {
                 runCatching { if (pendingSktbFile.exists()) pendingSktbFile.delete() }
                 runCatching { if (pendingMetaFile.exists()) pendingMetaFile.delete() }
             }
             Arrays.fill(passwordCopy, '\u0000')
+        }
+    }
+
+    private fun promotePendingSafetyBackup(
+        pendingSafety: PendingSafetyBackup,
+        committedGeneration: Long,
+    ): PromotionOutcome {
+        return synchronized(tempOpsLock) {
+            val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+        val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+        val pendingMeta = ParsedSafetyMeta(
+            metaFile = pendingSafety.metaFile,
+            safetyId = pendingSafety.safetyId,
+            createdAtEpochMs = pendingSafety.createdAtEpochMs,
+            expectedTargetGeneration = pendingSafety.expectedTargetGeneration,
+            sktbSha256 = pendingSafety.sktbSha256,
+            sktbSizeBytes = pendingSafety.sktbSizeBytes,
+            counts = pendingSafety.counts,
+            totals = pendingSafety.totals,
+        )
+
+        var sktbMoved = false
+        val promotionResult = runCatching {
+            if (pendingSafety.sktbFile.exists()) {
+                fileMover(pendingSafety.sktbFile, finalSktbFile)
+            }
+            sktbMoved = true
+            fileMover(pendingSafety.metaFile, finalMetaFile)
+        }
+
+        if (promotionResult.isSuccess && matchesSktbFile(finalSktbFile, pendingMeta)) {
+            cleanupStalePendingFilesAfterPromotion()
+            return@synchronized PromotionOutcome(
+                safetyBackup = SafetyBackupInfo(
+                    file = finalSktbFile,
+                    createdAtEpochMs = pendingSafety.createdAtEpochMs,
+                    counts = pendingSafety.counts,
+                    totals = pendingSafety.totals,
+                    isPendingPromotion = false,
+                    metadataVerified = true,
+                ),
+                status = SafetyBackupPromotionStatus.PROMOTED,
+                warning = null,
+            )
+        }
+
+        // Failure between the two renames: final .sktb is already updated, pending .meta.json remains.
+        if (sktbMoved && matchesSktbFile(finalSktbFile, pendingMeta)) {
+            return@synchronized PromotionOutcome(
+                safetyBackup = SafetyBackupInfo(
+                    file = finalSktbFile,
+                    createdAtEpochMs = pendingSafety.createdAtEpochMs,
+                    counts = pendingSafety.counts,
+                    totals = pendingSafety.totals,
+                    isPendingPromotion = true,
+                    metadataVerified = true,
+                ),
+                status = SafetyBackupPromotionStatus.PENDING_PROMOTION,
+                warning = "Данные восстановлены, но не удалось обновить метаданные страховочной копии. Сама копия прежних данных сохранена — можно откатиться к ней или экспортировать .sktb.",
+            )
+        }
+
+        // Failure before the first rename: pending .sktb + .meta.json are still intact.
+        if (matchesSktbFile(pendingSafety.sktbFile, pendingMeta)) {
+            return@synchronized PromotionOutcome(
+                safetyBackup = SafetyBackupInfo(
+                    file = pendingSafety.sktbFile,
+                    createdAtEpochMs = pendingSafety.createdAtEpochMs,
+                    counts = pendingSafety.counts,
+                    totals = pendingSafety.totals,
+                    isPendingPromotion = true,
+                    metadataVerified = true,
+                ),
+                status = SafetyBackupPromotionStatus.PENDING_PROMOTION,
+                warning = "Данные восстановлены, но не удалось перенести страховочную копию в основной слот. Копия прежних данных сохранена — можно откатиться к ней или экспортировать .sktb.",
+            )
+        }
+
+        // Fallback: preserve any surviving valid safety backup (never delete the sole copy).
+        val surviving = resolveLatestSafetyBackupLocked(committedGeneration)
+        if (surviving != null) {
+            PromotionOutcome(
+                safetyBackup = surviving,
+                status = SafetyBackupPromotionStatus.UNAVAILABLE,
+                warning = "Данные восстановлены, но не удалось завершить сохранение новой страховочной копии. Доступна сохранившаяся копия — можно откатиться к ней или экспортировать .sktb.",
+            )
+        } else {
+            PromotionOutcome(
+                safetyBackup = null,
+                status = SafetyBackupPromotionStatus.UNAVAILABLE,
+                warning = "Данные восстановлены, но не удалось сохранить страховочную копию прежних данных. Рекомендуется сразу создать новую резервную копию вручную.",
+            )
+        }
+        }
+    }
+
+    private fun recoverPendingSafetyBackupsLocked() {
+        if (!safetyBackupDir.isDirectory) return
+        val pendingFiles = safetyBackupDir.listFiles()
+            ?.filter { it.name.startsWith(PENDING_SAFETY_PREFIX) }
+            .orEmpty()
+        if (pendingFiles.isEmpty()) return
+
+        // Always remove incomplete temporary meta files.
+        for (file in pendingFiles) {
+            if (file.name.endsWith(".meta.tmp")) {
+                runCatching { file.delete() }
+            }
+        }
+
+        val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrDefault(0L)
+        val parsedPendingMetas = pendingFiles
+            .filter { it.name.endsWith(".meta.json") && it.isFile }
+            .mapNotNull { parseSafetyMetaFile(it) }
+
+        val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+        val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+
+        // 1. Delete uncommitted pending-safety-* (process died BEFORE Room commit). Never touch latest-*!
+        for (meta in parsedPendingMetas) {
+            val expectedGen = meta.expectedTargetGeneration
+            if (expectedGen != null && expectedGen > currentGeneration) {
+                deletePendingPair(meta)
+            }
+        }
+
+        // 2. Promote the newest committed pending-safety-* (process died AFTER Room commit).
+        val committedCandidates = parsedPendingMetas
+            .filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
+            .sortedWith(
+                compareByDescending<ParsedSafetyMeta> { it.expectedTargetGeneration ?: Long.MIN_VALUE }
+                    .thenByDescending { it.createdAtEpochMs },
+            )
+
+        var promotedSuccessfully = false
+        for (meta in committedCandidates) {
+            val pendingSktbFile = pendingSktbFileFor(meta)
+            val canPromoteBoth = pendingSktbFile != null && matchesSktbFile(pendingSktbFile, meta)
+            val canPromoteMetaOnly = (pendingSktbFile == null || !pendingSktbFile.exists()) &&
+                matchesSktbFile(finalSktbFile, meta)
+
+            if (canPromoteBoth) {
+                val moved = runCatching {
+                    fileMover(pendingSktbFile!!, finalSktbFile)
+                    fileMover(meta.metaFile, finalMetaFile)
+                }.isSuccess
+                if (moved && matchesSktbFile(finalSktbFile, meta)) {
+                    promotedSuccessfully = true
+                    break
+                }
+                // Promotion failed: do NOT delete anything to avoid losing the sole copy.
+                return
+            } else if (canPromoteMetaOnly) {
+                val moved = runCatching {
+                    fileMover(meta.metaFile, finalMetaFile)
+                }.isSuccess
+                if (moved && matchesSktbFile(finalSktbFile, meta)) {
+                    promotedSuccessfully = true
+                    break
+                }
+                // Second rename failed again: keep pending .meta.json so consistency is preserved.
+                return
+            }
+        }
+
+        if (promotedSuccessfully) {
+            cleanupStalePendingFilesAfterPromotion()
+            return
+        }
+
+        // Only clean orphaned pending files if latest-safety-backup.* is already a valid consistent pair.
+        val latestMeta = parseSafetyMetaFile(finalMetaFile)
+        if (latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)) {
+            for (meta in committedCandidates) {
+                val pendingSktb = pendingSktbFileFor(meta)
+                if (pendingSktb == null || !matchesSktbFile(pendingSktb, meta)) {
+                    deletePendingPair(meta)
+                }
+            }
+        }
+    }
+
+    private fun resolveLatestSafetyBackupLocked(currentGeneration: Long): SafetyBackupInfo? {
+        if (!safetyBackupDir.isDirectory) return null
+        val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
+        val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
+
+        // 1. Prefer any committed pending-safety-* whose promotion could not finish yet,
+        // ensuring .sktb and .meta.json are always cryptographically paired.
+        val committedPending = safetyBackupDir.listFiles()
+            ?.filter { it.name.startsWith(PENDING_SAFETY_PREFIX) && it.name.endsWith(".meta.json") && it.isFile }
+            ?.mapNotNull { parseSafetyMetaFile(it) }
+            ?.filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
+            ?.sortedWith(
+                compareByDescending<ParsedSafetyMeta> { it.expectedTargetGeneration ?: Long.MIN_VALUE }
+                    .thenByDescending { it.createdAtEpochMs },
+            )
+            .orEmpty()
+
+        for (meta in committedPending) {
+            val pendingSktb = pendingSktbFileFor(meta)
+            // Case: failure between the two renames (final .sktb already updated, meta still in pending).
+            if ((pendingSktb == null || !pendingSktb.exists()) && matchesSktbFile(finalSktbFile, meta)) {
+                return SafetyBackupInfo(
+                    file = finalSktbFile,
+                    createdAtEpochMs = meta.createdAtEpochMs,
+                    counts = meta.counts,
+                    totals = meta.totals,
+                    isPendingPromotion = true,
+                    metadataVerified = true,
+                )
+            }
+            // Case: failure before the first rename (both pending .sktb and pending .meta.json intact).
+            if (pendingSktb != null && matchesSktbFile(pendingSktb, meta)) {
+                return SafetyBackupInfo(
+                    file = pendingSktb,
+                    createdAtEpochMs = meta.createdAtEpochMs,
+                    counts = meta.counts,
+                    totals = meta.totals,
+                    isPendingPromotion = true,
+                    metadataVerified = true,
+                )
+            }
+        }
+
+        // 2. Standard promoted latest-safety-backup.sktb + latest-safety-backup.meta.json pair.
+        val latestMeta = parseSafetyMetaFile(finalMetaFile)
+        if (latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)) {
+            return SafetyBackupInfo(
+                file = finalSktbFile,
+                createdAtEpochMs = latestMeta.createdAtEpochMs,
+                counts = latestMeta.counts,
+                totals = latestMeta.totals,
+                isPendingPromotion = false,
+                metadataVerified = true,
+            )
+        }
+
+        // 3. Last-resort survival: never hide or delete a potentially sole valid SKTB file if meta is missing/mismatched.
+        if (finalSktbFile.isFile && finalSktbFile.length() > 0L && hasSktbMagic(finalSktbFile)) {
+            return SafetyBackupInfo(
+                file = finalSktbFile,
+                createdAtEpochMs = finalSktbFile.lastModified(),
+                counts = EMPTY_COUNTS,
+                totals = EMPTY_TOTALS,
+                isPendingPromotion = true,
+                metadataVerified = false,
+            )
+        }
+        return null
+    }
+
+    private fun pendingSktbFileFor(meta: ParsedSafetyMeta): File? {
+        val id = meta.safetyId ?: meta.metaFile.name
+            .removePrefix(PENDING_SAFETY_PREFIX)
+            .removeSuffix(".meta.json")
+            .takeIf { it.isNotBlank() }
+            ?: return null
+        return File(safetyBackupDir, "$PENDING_SAFETY_PREFIX$id.sktb")
+    }
+
+    private fun deletePendingPair(meta: ParsedSafetyMeta) {
+        pendingSktbFileFor(meta)?.let { sktb ->
+            runCatching { if (sktb.exists()) sktb.delete() }
+        }
+        runCatching { if (meta.metaFile.exists()) meta.metaFile.delete() }
+    }
+
+    private fun cleanupStalePendingFilesAfterPromotion() {
+        val remaining = runCatching {
+            safetyBackupDir.listFiles()?.filter { it.name.startsWith(PENDING_SAFETY_PREFIX) }.orEmpty()
+        }.getOrDefault(emptyList())
+        for (file in remaining) {
+            runCatching { file.delete() }
+        }
+    }
+
+    private fun parseSafetyMetaFile(metaFile: File): ParsedSafetyMeta? {
+        if (!metaFile.isFile || metaFile.length() <= 0L) return null
+        return runCatching {
+            val json = JSONObject(metaFile.readText(StandardCharsets.UTF_8))
+            val createdAt = json.getLong("createdAtEpochMs")
+            val cObj = json.getJSONObject("counts")
+            val tObj = json.getJSONObject("totals")
+            ParsedSafetyMeta(
+                metaFile = metaFile,
+                safetyId = json.optString("safetyId", "").takeIf { it.isNotBlank() },
+                createdAtEpochMs = createdAt,
+                expectedTargetGeneration = if (json.has("expectedTargetGeneration") && !json.isNull("expectedTargetGeneration")) {
+                    json.getLong("expectedTargetGeneration")
+                } else {
+                    null
+                },
+                sktbSha256 = json.optString("sktbSha256", "").takeIf { it.isNotBlank() },
+                sktbSizeBytes = if (json.has("sktbSizeBytes") && !json.isNull("sktbSizeBytes")) {
+                    json.getLong("sktbSizeBytes")
+                } else {
+                    null
+                },
+                counts = SnapshotCounts(
+                    accounts = cObj.getInt("accounts"),
+                    categories = cObj.getInt("categories"),
+                    operations = cObj.getInt("operations"),
+                    postings = cObj.getInt("postings"),
+                    importBatches = cObj.getInt("importBatches"),
+                    importRows = cObj.getInt("importRows"),
+                    allocations = cObj.getInt("allocations"),
+                    reconciliations = cObj.getInt("reconciliations"),
+                    hasSettings = cObj.getBoolean("hasSettings"),
+                ),
+                totals = SnapshotTotals(
+                    activeAccountsCount = tObj.getInt("activeAccountsCount"),
+                    activeOperationsCount = tObj.getInt("activeOperationsCount"),
+                    activeAccountsBalanceMinor = tObj.getLong("activeAccountsBalanceMinor"),
+                    allAccountsBalanceMinor = tObj.getLong("allAccountsBalanceMinor"),
+                ),
+            )
+        }.getOrNull()
+    }
+
+    private fun matchesSktbFile(sktbFile: File, meta: ParsedSafetyMeta): Boolean {
+        if (!sktbFile.isFile || sktbFile.length() <= 0L) return false
+        if (meta.sktbSizeBytes != null && sktbFile.length() != meta.sktbSizeBytes) return false
+        if (meta.sktbSha256 != null) {
+            val actualSha = runCatching { computeFileSha256Hex(sktbFile) }.getOrNull() ?: return false
+            return actualSha.equals(meta.sktbSha256, ignoreCase = true)
+        }
+        return hasSktbMagic(sktbFile)
+    }
+
+    private fun hasSktbMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return runCatching {
+            val magic = ByteArray(4)
+            file.inputStream().use { it.read(magic) == 4 } &&
+                magic[0] == 'S'.code.toByte() &&
+                magic[1] == 'K'.code.toByte() &&
+                magic[2] == 'T'.code.toByte() &&
+                magic[3] == 'B'.code.toByte()
+        }.getOrDefault(false)
+    }
+
+    private fun computeFileSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(64 * 1024).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun readCurrentGenerationSync(): Long {
+        db.openHelper.readableDatabase.query("SELECT generation FROM datasets WHERE id = 1").use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getLong(0) else 0L
         }
     }
 
@@ -1072,20 +1484,7 @@ class FullLedgerBackupService(
     }
 
     private fun moveAtomicallyOrReplace(source: File, destination: File) {
-        try {
-            Files.move(
-                source.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: Exception) {
-            Files.move(
-                source.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        }
+        defaultMoveAtomicallyOrReplace(source, destination)
     }
 
     private fun deleteSqliteFiles(dbFile: File) {
@@ -1182,6 +1581,50 @@ class FullLedgerBackupService(
         const val SAFETY_BACKUP_DIR_NAME = "safety_backups"
         const val SAFETY_BACKUP_FILE_NAME = "latest-safety-backup.sktb"
         const val SAFETY_BACKUP_META_FILE_NAME = "latest-safety-backup.meta.json"
+        const val PENDING_SAFETY_PREFIX = "pending-safety-"
+        private const val SAFETY_META_SCHEMA_VERSION = 2
+
+        private val EMPTY_COUNTS = SnapshotCounts(
+            accounts = 0,
+            categories = 0,
+            operations = 0,
+            postings = 0,
+            importBatches = 0,
+            importRows = 0,
+            allocations = 0,
+            reconciliations = 0,
+            hasSettings = false,
+        )
+        private val EMPTY_TOTALS = SnapshotTotals(
+            activeAccountsCount = 0,
+            activeOperationsCount = 0,
+            activeAccountsBalanceMinor = 0L,
+            allAccountsBalanceMinor = 0L,
+        )
+
+        fun defaultMoveAtomicallyOrReplace(source: File, destination: File) {
+            try {
+                Files.move(
+                    source.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Exception) {
+                Files.move(
+                    source.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }
+
+        fun hasPendingSafetyFiles(safetyBackupDir: File): Boolean {
+            if (!safetyBackupDir.isDirectory) return false
+            return runCatching {
+                safetyBackupDir.listFiles()?.any { it.name.startsWith(PENDING_SAFETY_PREFIX) } == true
+            }.getOrDefault(false)
+        }
 
         private val ORPHANED_TEMP_PREFIXES = listOf(
             "sakuta-backup-",

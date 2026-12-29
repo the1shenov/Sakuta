@@ -682,16 +682,28 @@ private fun SafetyBackupCard(
                 }
             }
 
+            if (safety.metadataVerified) {
+                Text(
+                    text = "Счетов: ${safety.counts.accounts} · Операций: ${safety.counts.operations} · Остаток: $balanceText",
+                    style = MaterialTheme.typography.bodyMedium.tabular(),
+                    color = palette.secondaryText,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Счетов ${safety.counts.accounts}, операций ${safety.counts.operations}, остаток $balanceDesc"
+                    },
+                )
+            } else {
+                Text(
+                    text = "Метаданные недоступны, но сам файл страховочной копии сохранён.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.secondaryText,
+                )
+            }
             Text(
-                text = "Счетов: ${safety.counts.accounts} · Операций: ${safety.counts.operations} · Остаток: $balanceText",
-                style = MaterialTheme.typography.bodyMedium.tabular(),
-                color = palette.secondaryText,
-                modifier = Modifier.semantics {
-                    contentDescription = "Счетов ${safety.counts.accounts}, операций ${safety.counts.operations}, остаток $balanceDesc"
+                text = if (safety.isPendingPromotion) {
+                    "Копия сохранена во временном слоте и доступна для отката или экспорта .sktb. Защищена тем же паролем, что использовался при восстановлении."
+                } else {
+                    "Защищена тем же паролем, что использовался при восстановлении. Можно откатиться или сохранить копию на устройство."
                 },
-            )
-            Text(
-                text = "Защищена тем же паролем, что использовался при восстановлении. Можно откатиться или сохранить копию на устройство.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.tertiaryText,
             )
