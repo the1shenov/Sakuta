@@ -1829,6 +1829,74 @@ class S41FullBackupRestoreTest {
         }
     }
 
+    @Test
+    fun dbReadFailureDuringRecoveryNeverDeletesPendingSafetyBackup() = runTest {
+        val srcDb = newInMemoryDb()
+        val liveDb = newInMemoryDb()
+        val healthyDb = newInMemoryDb()
+        val cacheDir = newTempCacheDir("sakuta-s41-dbread-cache-")
+        val safetyDir = newTempCacheDir("sakuta-s41-dbread-safety-")
+        val backupFile = File(cacheDir, "incoming.sktb")
+        val password = "DbRead-Failure-Safety-2026!".toCharArray()
+
+        try {
+            populateRichLedger(srcDb)
+            FullLedgerBackupService(appContext(), srcDb, cacheDir, safetyDir)
+                .exportToFile(backupFile, password, limits = fastLimits)
+
+            LedgerRepository(liveDb).createAccount(
+                "live_c1",
+                Account("live_acc", "Не удалять при сбое БД", AccountKind.MBANK, openingMinor = 321_000L, openingOn = LocalDate.of(2026, 8, 1)),
+            )
+
+            // Stage committed pending-safety-* (generation becomes 2, promotion fails before first rename).
+            val failingMoveService = FullLedgerBackupService(
+                context = appContext(),
+                db = liveDb,
+                cacheDir = cacheDir,
+                safetyBackupDir = safetyDir,
+                fileMover = { _, _ -> throw IOException("Injected rename failure") },
+            )
+            val preview = failingMoveService.prepareRestorePreview(backupFile, password, limits = fastLimits)
+            val res = failingMoveService.confirmRestore(preview, safetyBackupPassword = password, limits = fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PENDING_PROMOTION, res.safetyBackupStatus)
+            val pendingSktb = res.safetyBackup!!.file
+            assertTrue(pendingSktb.exists())
+            val pendingMeta = File(safetyDir, pendingSktb.name.removeSuffix(".sktb") + ".meta.json")
+            assertTrue(pendingMeta.exists())
+
+            // Simulate DB read failure by closing liveDb before running recovery!
+            liveDb.close()
+            val unreadableDbService = FullLedgerBackupService(appContext(), liveDb, cacheDir, safetyDir)
+            assertTrue(unreadableDbService.recoverPendingSafetyBackups())
+
+            // Pending safety files MUST NOT be deleted when DB cannot be read!
+            assertTrue("Pending .sktb must survive DB read failure", pendingSktb.exists())
+            assertTrue("Pending .meta.json must survive DB read failure", pendingMeta.exists())
+            val surfacedDuringOutage = unreadableDbService.getLatestSafetyBackup()
+            assertNotNull("Sole surviving pending backup must remain accessible", surfacedDuringOutage)
+            assertEquals(321_000L, surfacedDuringOutage!!.totals.activeAccountsBalanceMinor)
+
+            // Once DB is readable again at generation 2, recovery completes promotion cleanly.
+            healthyDb.openHelper.writableDatabase.execSQL(
+                "INSERT OR REPLACE INTO datasets(id, generation, revision, updatedAtEpochMs) VALUES (1, 2, 1, 1000)",
+            )
+            val recoveredService = FullLedgerBackupService(appContext(), healthyDb, cacheDir, safetyDir)
+            assertTrue(recoveredService.recoverPendingSafetyBackups())
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safetyDir))
+            val promoted = recoveredService.getLatestSafetyBackup()
+            assertNotNull(promoted)
+            assertFalse(promoted!!.isPendingPromotion)
+            assertEquals(321_000L, promoted.totals.activeAccountsBalanceMinor)
+        } finally {
+            runCatching { srcDb.close() }
+            runCatching { liveDb.close() }
+            runCatching { healthyDb.close() }
+            cacheDir.deleteRecursively()
+            safetyDir.deleteRecursively()
+        }
+    }
+
     private suspend fun assertBackupFails(expectedCode: BackupErrorCode, block: suspend () -> Unit) {
         try {
             block()

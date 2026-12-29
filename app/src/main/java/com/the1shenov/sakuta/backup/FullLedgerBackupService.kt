@@ -187,7 +187,7 @@ class FullLedgerBackupService(
             if (activeTempOps == 0) {
                 runCatching { recoverPendingSafetyBackupsLocked() }
             }
-            val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrDefault(0L)
+            val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrNull()
             resolveLatestSafetyBackupLocked(currentGeneration)
         }
     }
@@ -1126,7 +1126,8 @@ class FullLedgerBackupService(
             }
         }
 
-        val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrDefault(0L)
+        // If DB cannot be read (locked, busy, closed, etc.), abort without deleting or promoting anything.
+        val currentGeneration = runCatching { readCurrentGenerationSync() }.getOrNull() ?: return
         val parsedPendingMetas = pendingFiles
             .filter { it.name.endsWith(".meta.json") && it.isFile }
             .mapNotNull { parseSafetyMetaFile(it) }
@@ -1198,22 +1199,27 @@ class FullLedgerBackupService(
         }
     }
 
-    private fun resolveLatestSafetyBackupLocked(currentGeneration: Long): SafetyBackupInfo? {
+    private fun resolveLatestSafetyBackupLocked(currentGeneration: Long?): SafetyBackupInfo? {
         if (!safetyBackupDir.isDirectory) return null
         val finalSktbFile = File(safetyBackupDir, SAFETY_BACKUP_FILE_NAME)
         val finalMetaFile = File(safetyBackupDir, SAFETY_BACKUP_META_FILE_NAME)
 
-        // 1. Prefer any committed pending-safety-* whose promotion could not finish yet,
-        // ensuring .sktb and .meta.json are always cryptographically paired.
-        val committedPending = safetyBackupDir.listFiles()
+        val allPendingMetas = safetyBackupDir.listFiles()
             ?.filter { it.name.startsWith(PENDING_SAFETY_PREFIX) && it.name.endsWith(".meta.json") && it.isFile }
             ?.mapNotNull { parseSafetyMetaFile(it) }
-            ?.filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
             ?.sortedWith(
                 compareByDescending<ParsedSafetyMeta> { it.expectedTargetGeneration ?: Long.MIN_VALUE }
                     .thenByDescending { it.createdAtEpochMs },
             )
             .orEmpty()
+
+        // 1. Prefer any committed pending-safety-* whose promotion could not finish yet,
+        // ensuring .sktb and .meta.json are always cryptographically paired.
+        val committedPending = if (currentGeneration != null) {
+            allPendingMetas.filter { it.expectedTargetGeneration == null || it.expectedTargetGeneration <= currentGeneration }
+        } else {
+            emptyList()
+        }
 
         for (meta in committedPending) {
             val pendingSktb = pendingSktbFileFor(meta)
@@ -1241,6 +1247,23 @@ class FullLedgerBackupService(
             }
         }
 
+        // If DB could not be read, still check if final .sktb already matches a pending .meta.json (failure between renames).
+        if (currentGeneration == null) {
+            for (meta in allPendingMetas) {
+                val pendingSktb = pendingSktbFileFor(meta)
+                if ((pendingSktb == null || !pendingSktb.exists()) && matchesSktbFile(finalSktbFile, meta)) {
+                    return SafetyBackupInfo(
+                        file = finalSktbFile,
+                        createdAtEpochMs = meta.createdAtEpochMs,
+                        counts = meta.counts,
+                        totals = meta.totals,
+                        isPendingPromotion = true,
+                        metadataVerified = true,
+                    )
+                }
+            }
+        }
+
         // 2. Standard promoted latest-safety-backup.sktb + latest-safety-backup.meta.json pair.
         val latestMeta = parseSafetyMetaFile(finalMetaFile)
         if (latestMeta != null && matchesSktbFile(finalSktbFile, latestMeta)) {
@@ -1264,6 +1287,23 @@ class FullLedgerBackupService(
                 isPendingPromotion = true,
                 metadataVerified = false,
             )
+        }
+
+        // If DB could not be read and no latest exists, still surface a valid pending .sktb rather than hiding the sole copy.
+        if (currentGeneration == null) {
+            for (meta in allPendingMetas) {
+                val pendingSktb = pendingSktbFileFor(meta)
+                if (pendingSktb != null && matchesSktbFile(pendingSktb, meta)) {
+                    return SafetyBackupInfo(
+                        file = pendingSktb,
+                        createdAtEpochMs = meta.createdAtEpochMs,
+                        counts = meta.counts,
+                        totals = meta.totals,
+                        isPendingPromotion = true,
+                        metadataVerified = true,
+                    )
+                }
+            }
         }
         return null
     }
