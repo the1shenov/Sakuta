@@ -1,6 +1,11 @@
 package com.the1shenov.sakuta.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -104,7 +109,7 @@ class Sakuta011UiTest {
 
         composeRule.setContent {
             SakutaTheme(themeMode = ThemeMode.DARK) {
-                Box(modifier = Modifier.size(412.dp, 915.dp)) {
+                Box(modifier = Modifier.size(412.dp, 915.dp).background(Color.Black)) {
                     HomeScreen(
                         state = homeState,
                         onSelectAccountFilter = {},
@@ -120,7 +125,7 @@ class Sakuta011UiTest {
                     LiquidGlassBottomNavBar(
                         selectedTab = SakutaTab.HOME,
                         showAddButton = true,
-                        modifier = Modifier.align(Alignment.BottomCenter),
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 10.dp),
                         onSelectTab = { tab = it },
                         onAddClick = { shortClicks += 1 },
                         onAddLongClick = { longClicks += 1 },
@@ -284,7 +289,10 @@ class Sakuta011UiTest {
 
         composeRule.onNodeWithText("Комментарий").performClick()
         composeRule.onNodeWithTag("keypad", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNode(hasSetTextAction()).performTextReplacement("Кофе")
         composeRule.onNodeWithText("Готово").performClick()
+        composeRule.waitForIdle()
+        assertEquals("Кофе", editorState.note)
         composeRule.onNodeWithTag("keypad", useUnmergedTree = true).assertIsDisplayed()
 
         // Switch to Transfer -> shows both accounts & fee; same-account transfer blocks Save.

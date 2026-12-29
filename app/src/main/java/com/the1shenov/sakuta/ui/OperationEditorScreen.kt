@@ -2,6 +2,12 @@ package com.the1shenov.sakuta.ui
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -284,6 +290,17 @@ fun OperationEditorScreen(
         val keypadToSaveGap = if (maxHeight < 700.dp) 24.dp else 26.dp
         val scrollState = rememberScrollState()
 
+        if (activeSheet == EditorSheetKind.NOTE || activeSheet == EditorSheetKind.FEE) {
+            val fee = activeSheet == EditorSheetKind.FEE
+            EditorTextPanel(
+                fee = fee,
+                initial = if (fee) state.feeRaw else state.note,
+                onCommit = if (fee) onFeeChange else onNoteChange,
+                onDismiss = { activeSheet = EditorSheetKind.NONE },
+            )
+            return@BoxWithConstraints
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -355,6 +372,7 @@ fun OperationEditorScreen(
 
             EditorMiddle(
                 modifier = Modifier
+                    .padding(bottom = if (maxHeight < 700.dp) 8.dp else 0.dp)
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(scrollState),
@@ -671,93 +689,7 @@ fun OperationEditorScreen(
             }
         }
 
-        EditorSheetKind.NOTE -> {
-            var draftNote by remember(state.note) { mutableStateOf(state.note) }
-            AlertDialog(
-                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
-                containerColor = palette.glassCard,
-                titleContentColor = palette.primaryText,
-                textContentColor = palette.secondaryText,
-                title = { Text("Комментарий") },
-                text = {
-                    OutlinedTextField(
-                        value = draftNote,
-                        onValueChange = { draftNote = it },
-                        placeholder = { Text("Например: кофе, продукты") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(SakutaRadii.field),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            onNoteChange(draftNote)
-                            activeSheet = EditorSheetKind.NONE
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.primaryAccent,
-                            contentColor = palette.onPrimaryAccent,
-                        ),
-                    ) {
-                        Text("Готово")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { activeSheet = EditorSheetKind.NONE }) {
-                        Text("Отмена", color = palette.secondaryText)
-                    }
-                },
-            )
-        }
-
-        EditorSheetKind.FEE -> {
-            var draftFee by remember(state.feeRaw) { mutableStateOf(state.feeRaw) }
-            AlertDialog(
-                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
-                containerColor = palette.glassCard,
-                titleContentColor = palette.primaryText,
-                textContentColor = palette.secondaryText,
-                title = { Text("Комиссия (сом)") },
-                text = {
-                    OutlinedTextField(
-                        value = draftFee,
-                        onValueChange = { draftFee = it },
-                        placeholder = { Text("0,00") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(SakutaRadii.field),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            onFeeChange(draftFee)
-                            activeSheet = EditorSheetKind.NONE
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.primaryAccent,
-                            contentColor = palette.onPrimaryAccent,
-                        ),
-                    ) {
-                        Text("Готово")
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = {
-                            onFeeChange("")
-                            activeSheet = EditorSheetKind.NONE
-                        },
-                    ) {
-                        Text("Очистить", color = palette.secondaryText)
-                    }
-                },
-            )
-        }
-
-        EditorSheetKind.NONE -> Unit
+        EditorSheetKind.NOTE, EditorSheetKind.FEE, EditorSheetKind.NONE -> Unit
     }
 
     // Draft conflict dialog (TD-04/12): never silently discard unfinished draft or ignore requested kind.
@@ -872,6 +804,60 @@ fun OperationEditorScreen(
     }
 }
 
+// Use the editor window's existing inset handling. Keep the text and both actions
+// together above the IME, even when the remaining viewport needs to scroll.
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EditorTextPanel(
+    fee: Boolean,
+    initial: String,
+    onCommit: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var draft by remember(initial) { mutableStateOf(initial) }
+    val close = {
+        keyboard?.hide()
+        onDismiss()
+    }
+    val commit = {
+        onCommit(draft)
+        close()
+    }
+    BackHandler(onBack = close)
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+    ) {
+        Text(if (fee) "Комиссия (сом)" else "Комментарий",
+            style = MaterialTheme.typography.titleLarge, color = palette.primaryText)
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            placeholder = { Text(if (fee) "0,00" else "Например, кофе или продукты") },
+            singleLine = true,
+            shape = RoundedCornerShape(SakutaRadii.field),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (fee) KeyboardType.Decimal else KeyboardType.Text,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { commit() }),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        )
+        FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = close) { Text("Отмена") }
+            if (fee) TextButton(onClick = {
+                onCommit("")
+                close()
+            }) { Text("Очистить") }
+            Button(onClick = commit) { Text("Готово") }
+        }
+    }
+    LaunchedEffect(focus) { focus.requestFocus() }
+}
+
 // verticalScroll preserves the viewport minimum and lets the two children grow past it.
 // Measure the actual rows (including error text and actions) before allocating any free space.
 @Composable
@@ -892,7 +878,7 @@ private fun EditorMiddle(
         val footer = if (ordinary) (keyHeight * 0.73f).roundToPx() else 18.dp.roundToPx()
         val bottom = spacing + minOf(footer - spacing, extra / 3)
         val aroundAmount = height - amount.height - parameters.height - bottom
-        val top = if (ordinary) aroundAmount * 56 / 100 else aroundAmount * 2 / 5
+        val top = if (ordinary) aroundAmount * 59 / 100 else aroundAmount * 2 / 5
         layout(constraints.maxWidth, height) {
             amount.placeRelative(0, top)
             parameters.placeRelative(0, height - bottom - parameters.height)
@@ -954,27 +940,29 @@ private fun EditorAmount(
         }
         val style = digitStyle(size)
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("amountGroup")) {
-            if (sign.isNotEmpty()) Text(sign, style = style, modifier = Modifier.alignByBaseline())
-            InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
-                BasicTextField(
-                    value = value,
-                    onValueChange = onChange,
-                    singleLine = true,
-                    textStyle = style,
-                    cursorBrush = SolidColor(palette.primaryText),
-                    modifier = Modifier.width(width).alignByBaseline().testTag("digits")
-                        .semantics { contentDescription = "Сумма операции в сомах" },
-                    decorationBox = { inner ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (value.text.isEmpty()) Text("0", style = style)
-                            inner()
-                        }
-                    },
-                )
+            Row {
+                if (sign.isNotEmpty()) Text(sign, style = style, modifier = Modifier.alignByBaseline())
+                InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onChange,
+                        singleLine = true,
+                        textStyle = style,
+                        cursorBrush = SolidColor(palette.primaryText),
+                        modifier = Modifier.width(width).alignByBaseline().testTag("digits")
+                            .semantics { contentDescription = "Сумма операции в сомах" },
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (value.text.isEmpty()) Text("0", style = style)
+                                inner()
+                            }
+                        },
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("сом", style = unitStyle(size), maxLines = 1,
+                    modifier = Modifier.alignByBaseline().testTag("currency"))
             }
-            Spacer(Modifier.width(6.dp))
-            Text("сом", style = unitStyle(size), maxLines = 1,
-                modifier = Modifier.alignByBaseline().testTag("currency"))
             Spacer(Modifier.width(14.dp))
             LiquidGlassKeySurface(
                 onClick = onPaste,
@@ -1043,7 +1031,11 @@ private fun EditorKindSegmentedCapsule(
                 val isSelected = selected == kind
                 Box(
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(when (kind) {
+                            OperationKind.TRANSFER -> 1.15f
+                            OperationKind.INCOME -> 0.89f
+                            else -> 1f
+                        })
                         .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(21.dp))
                         .background(if (isSelected) palette.primaryAccent else Color.Transparent)
@@ -1053,6 +1045,7 @@ private fun EditorKindSegmentedCapsule(
                     Text(
                         text = label,
                         style = MaterialTheme.typography.bodyMedium,
+                        fontSize = if (LocalDensity.current.fontScale >= 1.25f) 12.sp else 13.sp,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                         color = if (isSelected) palette.onPrimaryAccent else palette.secondaryText,
                         maxLines = 1,
