@@ -419,4 +419,102 @@ object SakutaIcons {
             }
         }
     }
+
+    val Shield: ImageVector by lazy {
+        icon("Shield") {
+            strokePath {
+                moveTo(12f, 3.5f)
+                lineTo(19f, 6.5f)
+                verticalLineTo(11.8f)
+                curveTo(19f, 16.2f, 16f, 19.3f, 12f, 20.8f)
+                curveTo(8f, 19.3f, 5f, 16.2f, 5f, 11.8f)
+                verticalLineTo(6.5f)
+                close()
+                moveTo(9.5f, 12.2f)
+                lineTo(11.2f, 13.9f)
+                lineTo(14.8f, 10.3f)
+            }
+        }
+    }
+
+    val Upload: ImageVector by lazy {
+        icon("Upload") {
+            strokePath {
+                moveTo(12f, 15.5f)
+                verticalLineTo(5f)
+                moveTo(8f, 8.5f)
+                lineTo(12f, 4.5f)
+                lineTo(16f, 8.5f)
+                moveTo(4.5f, 14.5f)
+                verticalLineTo(18f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 6f, 19.5f)
+                horizontalLineTo(18f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 19.5f, 18f)
+                verticalLineTo(14.5f)
+            }
+        }
+    }
+
+    val Download: ImageVector by lazy {
+        icon("Download") {
+            strokePath {
+                moveTo(12f, 4.5f)
+                verticalLineTo(15f)
+                moveTo(8f, 11.5f)
+                lineTo(12f, 15.5f)
+                lineTo(16f, 11.5f)
+                moveTo(4.5f, 14.5f)
+                verticalLineTo(18f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 6f, 19.5f)
+                horizontalLineTo(18f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 19.5f, 18f)
+                verticalLineTo(14.5f)
+            }
+        }
+    }
+
+    val Lock: ImageVector by lazy {
+        icon("Lock") {
+            strokePath {
+                moveTo(6.5f, 11f)
+                horizontalLineTo(17.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 19f, 12.5f)
+                verticalLineTo(18.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 17.5f, 20f)
+                horizontalLineTo(6.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 5f, 18.5f)
+                verticalLineTo(12.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 6.5f, 11f)
+                close()
+                moveTo(8.5f, 11f)
+                verticalLineTo(8f)
+                arcTo(3.5f, 3.5f, 0f, false, true, 15.5f, 8f)
+                verticalLineTo(11f)
+            }
+        }
+    }
+
+    val FileArchive: ImageVector by lazy {
+        icon("FileArchive") {
+            strokePath {
+                moveTo(6.5f, 3.5f)
+                horizontalLineTo(14f)
+                lineTo(18.5f, 8f)
+                verticalLineTo(19f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 17f, 20.5f)
+                horizontalLineTo(6.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 5f, 19f)
+                verticalLineTo(5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 6.5f, 3.5f)
+                close()
+                moveTo(13.5f, 3.5f)
+                verticalLineTo(8.5f)
+                horizontalLineTo(18.5f)
+                moveTo(9f, 13f)
+                horizontalLineTo(15f)
+                moveTo(9f, 16.5f)
+                horizontalLineTo(13f)
+            }
+        }
+    }
 }

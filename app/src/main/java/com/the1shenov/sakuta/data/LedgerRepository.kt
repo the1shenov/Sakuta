@@ -1577,7 +1577,14 @@ class LedgerRepository(
         themeMode: ThemeMode? = null,
         recentLimit: Int? = null,
         homeSectionOrder: List<HomeSection>? = null,
+        expectedGeneration: Long? = null,
     ): AppSettings = db.withTransaction {
+        if (expectedGeneration != null) {
+            val dataset = ensureDataset()
+            if (dataset.generation != expectedGeneration) {
+                throw GenerationMismatchException(expectedGeneration, dataset.generation)
+            }
+        }
         val current = ensureSettings()
         val clampedRecent = (recentLimit ?: current.recentLimit).coerceIn(1, 50)
         val orderCsv = homeSectionOrder?.joinToString(",") { it.name } ?: current.homeSectionOrderCsv
@@ -1593,7 +1600,15 @@ class LedgerRepository(
     /**
      * Resets Home view preferences (order, recentLimit, visibility) WITHOUT touching the ledger.
      */
-    suspend fun resetHomeViewSettings(): AppSettings = db.withTransaction {
+    suspend fun resetHomeViewSettings(
+        expectedGeneration: Long? = null,
+    ): AppSettings = db.withTransaction {
+        if (expectedGeneration != null) {
+            val dataset = ensureDataset()
+            if (dataset.generation != expectedGeneration) {
+                throw GenerationMismatchException(expectedGeneration, dataset.generation)
+            }
+        }
         val current = ensureSettings()
         val updated = current.copy(
             recentLimit = AppSettings.DEFAULT_RECENT_LIMIT,

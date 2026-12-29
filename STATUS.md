@@ -1,30 +1,36 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-29 (этап **S3.2 — Stabilization & Permanent Personal Release**, ветка `s3.1/ui-polish`, PR #5, версия `0.0.4` / `versionCode = 4`, правки по аудиту GPT-6.3 Astra)
+Последнее обновление: 2026-12-29 (этап **S4.1 — Full Encrypted Backup & Restore**, ветка `s4.1/encrypted-backup`, версия `0.1.0` / `versionCode = 5`)
 
-## 1. Цель этапа S3.2
-Закрыть дефекты аудита S3.1 (TD-03, TD-04/12, TD-05, TD-06, TD-09), заменить иконку приложения на адаптивный векторный знак Sakuta (обычная, круглая, monochrome), наладить постоянную подпись личного **Release**-пакета `com.the1shenov.sakuta` (без `.debug`) и подготовить проверенную пару APK **A → B** для обновления поверх без потери данных на Redmi Note 14 Pro 4G.
+## 1. Цель этапа S4.1
+Реализовать полную переносимую парольно-зашифрованную резервную копию (`.sktb`) и безопасное двухфазное восстановление для полной схемы Room v2 (без изменения схемы БД и без привязки к Android Keystore / ключу подписи APK), с монохромным UI в Настройках и регрессионным покрытием T10/T14.
 
 ## 2. Среда исполнения
-- **Локально (телефон):** Android ARM64 (`aarch64`, `com.agy` sandbox). Установлены `openjdk-21` (`keytool`), `apksigner 37.0.0`, `aapt2 16.0.0.4-4`, `gh`. Android SDK/эмулятор локально отсутствуют.
+- **Локально (телефон):** Android ARM64 (`aarch64`, `com.agy` sandbox). Android SDK/эмулятор локально отсутствуют.
 - **CI (GitHub Actions, Ubuntu x64):**
   - PR CI (`.github/workflows/android-debug.yml`) — без секретов; прогоняет `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверку манифеста.
-  - Personal Release (`.github/workflows/android-release.yml`) — только `workflow_dispatch` с `main`; неподписанная сборка в Job 1, изолированная подпись и верификация сертификата в Job 2 с окружением `sakuta-release` (ограничено веткой `main`).
-- **Инструментальные тесты (`:app:connectedDebugAndroidTest`) и эмулятор:** НЕ запускались (нет подключённого эмулятора/ADB в среде сборки; сборка `assembleDebugAndroidTest` не заменяет запуск).
+  - Personal Release (`.github/workflows/android-release.yml`) — только вручную через `workflow_dispatch` с `main`.
+- **Инструментальные тесты (`:app:connectedDebugAndroidTest`) и эмулятор:** НЕ запускались.
 
-## 3. Что исправлено в S3.2
-- **TD-06 (`SakutaViewModel.kt`, `HomeScreen.kt`, `MainActivity.kt`):** разделены дата остатка (`homeDate`) и месяц сводки (`homeSummaryMonth: YearMonth`). Стрелки «За месяц» меняют только сводку и детализацию перехода в Историю; баланс, дата остатка, выбранный счёт и последние операции не меняются; выбранный месяц не сбрасывается при обновлении БД и `refreshToday()`.
-- **TD-04/12 (`OperationEditorViewModel.kt`, `OperationEditorScreen.kt`, `MainActivity.kt`):** явное закрытие (`onExplicitClose`) удаляет нетронутый пустой черновик и сохраняет черновик с любым вводом (сумма, заметка, дата, категория, комиссия, сменённый счёт). При открытии новой операции другого типа/счёта поверх непустого черновика показывается диалог выбора («Продолжить» / «Начать новое») без молчаливой потери данных. Пересоздание Activity сохраняет `KEY_DRAFT_ID`/`KEY_EDIT_OP_ID` и восстанавливает без подмены счёта; защита T11/T12 сохранена.
-- **Счёт по умолчанию и TD-09 (`SakutaViewModel.kt`, `AnalyticsScreen.kt`, `OperationEditorScreen.kt`):** для новой операции с Главной подставляется выбранный активный счёт (для перевода — как источник), при «Все счета» — основной активный; архивные счета исключены; перевод самому себе запрещён; при отсутствии счетов / <2 счетов для перевода выводятся понятные подсказки. На экране «Аналитика» отображается фактический фильтр счёта с чипами переключения и кнопкой сброса.
-- **TD-05 (`AmountInputEditor.kt`, `OperationEditorScreen.kt`):** ввод суммы переведён на `BasicTextField` с курсором, выделением, правкой в середине, системным меню и кнопкой явной вставки (без чтения буфера в фоне), при сохранении встроенной цифровой клавиатуры и единой валидации `MoneyParser` без молчаливого округления или изменения неоднозначного ввода.
-- **TD-03 (`HomeScreen.kt`, `SakutaFormatters.kt`):** удалена конвертация `Long → Float` на карточке баланса; используется мягкая смена точных строк (и мгновенная смена без фейда при скрытии сумм); TalkBack-описания скрытых элементов не содержат цифр.
-- **Иконка и различимость пакетов:** старое белое кольцо заменено на адаптивную стеклянную `S` из согласованного SVG (`ic_launcher_foreground.xml`, `ic_launcher_monochrome.xml`, `ic_launcher.xml`, `ic_launcher_round.xml`, `AndroidManifest.xml`). Debug-сборка отображается в лаунчере как `Sakuta Debug`, Release — как `Sakuta`.
-- **Постоянный Release и версионирование:** единый источник истины `version.properties` (`0.0.3` / `3`), создан постоянный личный ключ PKCS12 RSA-3072 (alias `sakuta-release`, срок 50 лет), проверена резервная копия вне Antigravity/Sakuta, настроено окружение `sakuta-release` (только `main`) с секретами, закреплён публичный SHA-256 сертификата в `signing/expected-release-cert-sha256.txt`.
+## 3. Что реализовано в S4.1
+- **Ядро бэкапа и восстановления (`FullLedgerSnapshotCodec.kt`, `FullLedgerBackupService.kt`, `LedgerDaos.kt`, `LedgerRepository.kt`, `SakutaApp.kt`):**
+  - Согласованный логический снимок Room v2 (все 9 рабочих таблиц: `accounts`, `categories`, `operations`, `postings`, `import_batches`, `import_rows`, `allocations`, `reconciliations`, `settings`) читается в одной Room-транзакции; `drafts`, `receipts` и `s0_probe_entries` исключены.
+  - Переносимый контейнер `SKTB v1` (`PBKDF2-HMAC-SHA256` + потоковый `AES-256-GCM`, 64 КиБ чанки, лимит 32 МиБ).
+  - Двухфазное восстановление (`prepareRestorePreview` → `confirmRestore`): расшифровка в приватный временный файл, валидация во временной Room v2 БД (`PRAGMA integrity_check`, `PRAGMA foreign_key_check`), расчёт diff, проверка `generation`/`revision` перед заменой, создание и верификация постоянной зашифрованной страховочной копии в `filesDir/safety_backups/latest-safety-backup.sktb` (защищена паролем восстановления; доступна для отката, экспорта и удаления в UI), неотменяемая (`NonCancellable`) атомарная замена таблиц с очисткой `drafts`/`receipts` и увеличением `generation + 1`.
+  - Безопасный экспорт в SAF (`exportToStream` полностью шифрует `.sktb` во временный файл до записи в `OutputStream`, при отмене/ошибке удаляет пустой SAF-документ через `DocumentsContract.deleteDocument`) и автоочистка осиротевших временных файлов в `cacheDir` при старте `SakutaApp.onCreate()`.
+  - В `LedgerRepository` добавлена проверка `expectedGeneration` для `updateViewSettings` и `resetHomeViewSettings`.
+- **UI, ViewModel и навигация (`BackupViewModel.kt`, `BackupRestoreScreen.kt`, `AccountsAndSettingsScreens.kt`, `MainActivity.kt`, `SakutaIcons.kt`):**
+  - Секция «Резервная копия» в Настройках с переходом на отдельный экран `OverlayRoute.BACKUP` (строгий монохром AMOLED Black + White + Liquid Glass).
+  - Экспорт через системный SAF `CreateDocument("application/octet-stream")` с именем `sakuta-backup-YYYY-MM-DD-HHmm.sktb` (без запроса доступа ко всему хранилищу), валидация пароля (≥ 8 символов, двойной ввод, поддержка длинных фраз и вставки, переключатель видимости), прогресс, отмена и немедленная очистка пароля из `CharArray` и UI state.
+  - Восстановление через системный SAF `OpenDocument` с фазой предпросмотра (дата копии, сравнение счетов, операций, выписок и итогового остатка с учётом `hideBalances`), явным предупреждением об удалении черновиков, предложением сначала создать копию текущих данных, двухшаговым подтверждением замены, блокировкой отмены/выхода во время `APPLYING_RESTORE` и карточкой управления последней страховочной копией (откат, экспорт, удаление).
+- **Версия и документация (`version.properties`, `CHANGELOG.md`, `STATUS.md`):**
+  - Версия `0.1.0` (`versionCode = 5`).
 
-## 4. Тесты и ограничения
-- **Unit + Robolectric (JVM/CI):** T01–T13 + S3.1 + 5 новых регрессионных наборов `S32StabilizationRegressionTest` (TD-03, TD-04/12, TD-05, TD-06, TD-09).
-- **Не проверено автоматически:** реальное обновление A → B с сохранением пользовательских данных на Android (нет эмулятора) и `connectedDebugAndroidTest` — требуется ручная проверка владельцем на Redmi Note 14 Pro 4G (инструкция в финальном отчёте и `RELEASING.md`).
+## 4. Тесты и проверки
+- **Unit + Robolectric (GitHub Actions CI, PR #6):** 53 пройдено, 0 провалено, 0 пропущено (включая 12 комплексных регрессионных наборов `S41FullBackupRestoreTest.kt`: полный цикл Room v2, исключение `drafts`/`receipts`/`s0_probe_entries` и локальный `generation + 1`, чистая установка и повторное восстановление без дублей, негативные сценарии T10, блокировка при изменении БД после предпросмотра, отказ страховочной копии, регрессия `generation` в `OperationEditorViewModel` / отложенных командах / черновиках + идемпотентность/конфликт `commandId`, переживание `bankId`/allocations и повторный импорт без дублей, а также правки обоих раундов аудита P1/P2/P3: откат/экспорт/удаление страховочной копии, сохранение прежней `latest-safety-backup` при сбое отката и удаление `pending-safety-*`, реальный `Job.cancel()` во время `APPLYING_RESTORE` без потери `RestoreResult`, явное предупреждение при `DocumentsContract.deleteDocument == false`, 0 байт в потоке при отмене `exportToStream` и синхронизированная очистка осиротевших временных файлов).
+- **Сборка и проверки CI:** `:app:testDebugUnitTest`, `:app:lintDebug`, `:app:assembleDebug`, `:app:assembleDebugAndroidTest`, `:app:assembleRelease` + `zipalign` + проверка манифеста — всё успешно (код выхода 0).
+- **Доступные артефакты PR CI (до merge):** `sakuta-debug-apk`, `sakuta-release-unsigned-apk`, `sakuta-reports`.
+- **Не проверено автоматически:** `:app:connectedDebugAndroidTest` и ручная проверка на Redmi Note 14 Pro 4G (нет подключённого эмулятора/устройства в CI).
 
-## 5. Блокеры и следующее действие
-- **Блокер до штатного cloud-выпуска:** `.github/workflows/android-release.yml` заработает через `workflow_dispatch` только после merge PR #5 в `main`. До merge обе проверенные Release-сборки (`A` `0.0.2/2` и `B` `0.0.3/3`) подписаны локально тем же постоянным ключом.
-- **Следующее действие:** ручная проверка владельцем на Redmi (сохранить пароль ключа в менеджер паролей и удалить временный файл, установить A → создать тестовые данные → обновить до B → проверить сохранность данных и UI), затем решение о merge PR #5.
+## 5. Следующее действие
+- Аудит PR #6 владельцем (Codex/Astra по желанию владельца) и ручная проверка на Redmi (через Debug APK из CI или после merge в `main` — через ручной `android-release.yml`). PR #6 не смержен.

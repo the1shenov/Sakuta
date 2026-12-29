@@ -404,6 +404,7 @@ fun SettingsScreen(
     state: SakutaUiState,
     versionDisplay: String,
     onClose: () -> Unit,
+    onOpenBackup: () -> Unit = {},
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetRecentLimit: (Int) -> Unit,
     onMoveSection: (HomeSection, Int) -> Unit,
@@ -482,7 +483,66 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 2: Home view (recent limit, drag-and-drop + accessible arrows, reset)
+            // Section 2: Encrypted Backup & Restore (S4.1)
+            item(key = "sec_backup") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SettingsSectionTitle("Резервная копия")
+                    LiquidGlassSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pressScaleClickable { onOpenBackup() },
+                        cornerRadius = SakutaRadii.card,
+                        intensity = GlassIntensity.SUBTLE,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 60.dp)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.secondarySurface),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = SakutaIcons.Shield,
+                                    contentDescription = null,
+                                    tint = palette.primaryText,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Зашифрованная копия",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.primaryText,
+                                )
+                                Text(
+                                    text = "Экспорт и восстановление полной базы (.sktb)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.secondaryText,
+                                )
+                            }
+                            Icon(
+                                imageVector = SakutaIcons.ChevronRight,
+                                contentDescription = "Открыть резервное копирование",
+                                tint = palette.tertiaryText,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Section 3: Home view (recent limit, drag-and-drop + accessible arrows, reset)
             item(key = "sec_home_view") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSectionTitle("Вид «Главной»")
