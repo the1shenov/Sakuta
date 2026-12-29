@@ -219,7 +219,7 @@ fun OperationEditorScreen(
     val isAmountValidForSave = if (amountMasked) {
         true
     } else {
-        val parsed = MoneyParser.parseToMinor(state.amountRaw)
+        val parsed = MoneyParser.parsePositiveTyiyn(state.amountRaw)
         parsed is AmountParseResult.Valid && parsed.minorUnits > 0L && state.liveAmountError == null
     }
 
@@ -269,6 +269,7 @@ fun OperationEditorScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
+        val availableWidth = maxWidth
         val compactHeight = maxHeight < 700.dp || density.fontScale >= 1.25f
         val veryCompactHeight = maxHeight < 600.dp || density.fontScale >= 1.3f
         val keyHeight: Dp = when {
@@ -418,7 +419,7 @@ fun OperationEditorScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             // Symmetric left spacer keeps amount optically centered on normal widths.
-                            if (maxWidth >= 340.dp) {
+                            if (availableWidth >= 340.dp) {
                                 Spacer(modifier = Modifier.width(48.dp))
                             }
 
