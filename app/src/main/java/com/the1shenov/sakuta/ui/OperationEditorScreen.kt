@@ -5,11 +5,9 @@ import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,20 +23,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -64,13 +65,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.the1shenov.sakuta.domain.Account
+import com.the1shenov.sakuta.domain.AmountParseResult
 import com.the1shenov.sakuta.domain.Category
 import com.the1shenov.sakuta.domain.CategoryKind
+import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.ui.design.GlassIntensity
+import com.the1shenov.sakuta.ui.design.LiquidGlassKeySurface
 import com.the1shenov.sakuta.ui.design.LiquidGlassSurface
 import com.the1shenov.sakuta.ui.design.LocalSakutaPalette
 import com.the1shenov.sakuta.ui.design.SakutaIcons
@@ -80,8 +86,19 @@ import com.the1shenov.sakuta.ui.design.pressScaleClickable
 import com.the1shenov.sakuta.ui.design.tabular
 import kotlinx.coroutines.awaitCancellation
 import java.time.LocalDate
+import java.time.YearMonth
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
+private enum class EditorSheetKind {
+    NONE,
+    ACCOUNT,
+    TARGET_ACCOUNT,
+    CATEGORY,
+    DATE,
+    NOTE,
+    FEE,
+}
+
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun OperationEditorScreen(
     state: OperationEditorState,
@@ -115,7 +132,9 @@ fun OperationEditorScreen(
 ) {
     val palette = LocalSakutaPalette.current
     val context = LocalContext.current
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    var activeSheet by remember { mutableStateOf(EditorSheetKind.NONE) }
     var showRefundDialog by remember { mutableStateOf(false) }
     var revealMaskedEditAmount by rememberSaveable(state.editingOperationId, hideBalances) {
         mutableStateOf(!hideBalances || !state.isEditMode)
@@ -193,60 +212,489 @@ fun OperationEditorScreen(
 
     val noAccountsAvailable = !state.isEditMode && accounts.isEmpty()
     val insufficientAccountsForTransfer = !state.isEditMode && state.kind == OperationKind.TRANSFER && accounts.size < 2
+    val sameAccountTransfer = !state.isEditMode &&
+        state.kind == OperationKind.TRANSFER &&
+        (state.targetAccountId == null || state.targetAccountId == state.accountId)
 
-    Scaffold(
-        containerColor = palette.background,
-        topBar = {
+    val isAmountValidForSave = if (amountMasked) {
+        true
+    } else {
+        val parsed = MoneyParser.parseToMinor(state.amountRaw)
+        parsed is AmountParseResult.Valid && parsed.minorUnits > 0L && state.liveAmountError == null
+    }
+
+    val saveBlocked = !state.isReady ||
+        state.isSaving ||
+        state.pendingDraftConflict != null ||
+        noAccountsAvailable ||
+        insufficientAccountsForTransfer ||
+        sameAccountTransfer ||
+        !isAmountValidForSave ||
+        state.conflict is EditorConflict.GenerationMismatch
+
+    val selectedAccountName = accounts.firstOrNull { it.id == state.accountId }?.let { acc ->
+        if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name
+    } ?: if (accounts.isEmpty()) "Нет счетов" else "Выбрать"
+
+    val selectedTargetAccountName = accounts.firstOrNull { it.id == state.targetAccountId && it.id != state.accountId }?.let { acc ->
+        if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name
+    } ?: if (accounts.size < 2) "Нужно 2 счёта" else "Выбрать"
+
+    val selectedCategoryName = state.categoryId?.let { id ->
+        categories.firstOrNull { it.id == id }?.name
+    } ?: "Без категории"
+
+    val dateDisplayValue = if (state.occurredOn == today) {
+        "Сегодня"
+    } else {
+        SakutaFormatters.formatShortDate(state.occurredOn)
+    }
+
+    val noteDisplayValue = state.note.trim().ifEmpty { "Добавить" }
+    val feeDisplayValue = state.feeRaw.trim().let { raw ->
+        if (raw.isEmpty()) "Без комиссии" else "$raw сом"
+    }
+
+    val hideKeypadForTextInput = imeVisible ||
+        activeSheet == EditorSheetKind.NOTE ||
+        activeSheet == EditorSheetKind.FEE ||
+        amountMasked ||
+        state.pendingDraftConflict != null
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        val compactHeight = maxHeight < 700.dp || density.fontScale >= 1.25f
+        val veryCompactHeight = maxHeight < 600.dp || density.fontScale >= 1.3f
+        val keyHeight: Dp = when {
+            veryCompactHeight -> 48.dp
+            compactHeight -> 50.dp
+            else -> 54.dp
+        }
+        val keypadToSaveGap: Dp = when {
+            veryCompactHeight -> 12.dp
+            compactHeight -> 18.dp
+            else -> 26.dp
+        }
+        val amountVerticalPadding: Dp = when {
+            veryCompactHeight -> 8.dp
+            compactHeight -> 14.dp
+            else -> 22.dp
+        }
+        val scrollState = rememberScrollState()
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = SakutaSpacing.lg),
+        ) {
+            // Top bar: left round close button + right unified glass segmented capsule (or edit badge).
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.background)
-                    .statusBarsPadding()
-                    .padding(horizontal = SakutaSpacing.sm, vertical = 8.dp),
+                    .padding(top = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
+                LiquidGlassKeySurface(
+                    onClick = onClose,
+                    cornerRadius = 24.dp,
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .pressScaleClickable { onClose() },
-                    contentAlignment = Alignment.Center,
+                        .size(48.dp)
+                        .semantics { contentDescription = "Закрыть" },
                 ) {
-                    Icon(SakutaIcons.Close, contentDescription = "Закрыть", tint = palette.primaryText, modifier = Modifier.size(20.dp))
+                    Icon(
+                        imageVector = SakutaIcons.Close,
+                        contentDescription = null,
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
-                Text(
-                    text = if (state.isEditMode) "Редактирование" else "Новая операция",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.primaryText,
-                )
+
+                if (!state.isEditMode) {
+                    EditorKindSegmentedCapsule(
+                        selected = state.kind,
+                        onSelect = onKindChange,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    LiquidGlassSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        cornerRadius = 24.dp,
+                        intensity = GlassIntensity.SUBTLE,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Редактирование",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.primaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = SakutaFormatters.operationKindLabel(state.kind),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.secondaryText,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
-        },
-        bottomBar = {
-            Surface(
-                color = palette.background,
-                modifier = Modifier.fillMaxWidth().imePadding().navigationBarsPadding(),
+
+            // Main adaptive area: scrolls cleanly on short screens / large font scales.
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState),
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = SakutaSpacing.lg, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    // Hide built-in numeric keypad when system IME is active (e.g. fee/note) or amount is masked.
-                    if (!imeVisible && !amountMasked && state.pendingDraftConflict == null) {
-                        MonochromeNumericKeypad(onKeyPress = applyKeypadKey)
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Conflict banner if present
+                    state.conflict?.let { conflict ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LiquidGlassSurface(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = SakutaRadii.card,
+                            intensity = GlassIntensity.MODERATE,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = when (conflict) {
+                                        is EditorConflict.VersionConflict -> conflict.message
+                                        is EditorConflict.GenerationMismatch -> conflict.message
+                                    },
+                                    color = palette.primaryText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                if (conflict is EditorConflict.VersionConflict) {
+                                    OutlinedButton(
+                                        onClick = onReloadConflict,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Перечитать запись")
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    val saveBlocked = !state.isReady ||
-                        state.isSaving ||
-                        state.pendingDraftConflict != null ||
-                        noAccountsAvailable ||
-                        insufficientAccountsForTransfer ||
-                        state.conflict is EditorConflict.GenerationMismatch
+                    // Centered Amount Hero + right round Clipboard icon button (no text paste button).
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = amountVerticalPadding),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val signPrefix = when (state.kind) {
+                            OperationKind.EXPENSE, OperationKind.FEE -> "− "
+                            OperationKind.INCOME, OperationKind.REFUND -> "+ "
+                            OperationKind.TRANSFER -> ""
+                        }
+                        val amountFontSize = if (amountFieldValue.text.length > 10) 30.sp else 36.sp
+                        val amountLineHeight = if (amountFieldValue.text.length > 10) 36.sp else 42.sp
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            // Symmetric left spacer keeps amount optically centered on normal widths.
+                            if (maxWidth >= 340.dp) {
+                                Spacer(modifier = Modifier.width(48.dp))
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                if (amountMasked) {
+                                    Text(
+                                        text = SakutaFormatters.MASKED_AMOUNT,
+                                        style = MaterialTheme.typography.headlineLarge
+                                            .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
+                                            .tabular(),
+                                        color = palette.primaryText,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.semantics { contentDescription = "Сумма скрыта" },
+                                    )
+                                } else {
+                                    if (signPrefix.isNotEmpty() && amountFieldValue.text.isNotEmpty()) {
+                                        Text(
+                                            text = signPrefix,
+                                            style = MaterialTheme.typography.headlineLarge
+                                                .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
+                                                .tabular(),
+                                            color = palette.primaryText,
+                                        )
+                                    }
+                                    // Suppress platform IME while keeping native cursor, selection, and copy/paste.
+                                    InterceptPlatformTextInput(
+                                        interceptor = { _, _ -> awaitCancellation() },
+                                    ) {
+                                        BasicTextField(
+                                            value = amountFieldValue,
+                                            onValueChange = { incoming ->
+                                                amountFieldValue = incoming
+                                                if (incoming.text != state.amountRaw) {
+                                                    onAmountChange(incoming.text)
+                                                }
+                                            },
+                                            singleLine = true,
+                                            textStyle = MaterialTheme.typography.headlineLarge
+                                                .copy(
+                                                    fontSize = amountFontSize,
+                                                    lineHeight = amountLineHeight,
+                                                    color = palette.primaryText,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                .tabular(),
+                                            cursorBrush = SolidColor(palette.primaryText),
+                                            modifier = Modifier
+                                                .width(IntrinsicSize.Min)
+                                                .widthIn(min = 76.dp, max = 210.dp)
+                                                .semantics { contentDescription = "Сумма операции в сомах" },
+                                            decorationBox = { innerTextField ->
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    if (amountFieldValue.text.isEmpty()) {
+                                                        Text(
+                                                            text = "0",
+                                                            style = MaterialTheme.typography.headlineLarge
+                                                                .copy(fontSize = amountFontSize, lineHeight = amountLineHeight)
+                                                                .tabular(),
+                                                            color = palette.tertiaryText,
+                                                            textAlign = TextAlign.Center,
+                                                        )
+                                                    }
+                                                    innerTextField()
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "сом",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = palette.secondaryText,
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                )
+                            }
+
+                            if (!amountMasked) {
+                                LiquidGlassKeySurface(
+                                    onClick = applyExplicitPaste,
+                                    cornerRadius = 24.dp,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .semantics { contentDescription = "Вставить из буфера" },
+                                ) {
+                                    Icon(
+                                        imageVector = SakutaIcons.Clipboard,
+                                        contentDescription = null,
+                                        tint = palette.secondaryText,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            } else {
+                                Spacer(modifier = Modifier.width(48.dp))
+                            }
+                        }
+
+                        if (amountMasked) {
+                            TextButton(onClick = { revealMaskedEditAmount = true }) {
+                                Text("Показать и изменить сумму", color = palette.primaryText)
+                            }
+                        }
+
+                        val displayedError = state.error ?: state.liveAmountError ?: when {
+                            noAccountsAvailable -> "Нет доступных активных счетов."
+                            insufficientAccountsForTransfer -> "Для перевода нужно минимум два активных счёта."
+                            else -> null
+                        }
+                        displayedError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.primaryText,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            )
+                        }
+                    }
+
+                    // Unified cold-graphite Liquid Glass parameter card (radius 24dp).
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 24.dp,
+                        intensity = GlassIntensity.SUBTLE,
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            EditorParameterRow(
+                                icon = SakutaIcons.Wallet,
+                                label = if (state.kind == OperationKind.TRANSFER) "Со счёта" else "Счёт",
+                                value = selectedAccountName,
+                                enabled = !state.isEditMode && accounts.isNotEmpty(),
+                                showChevron = !state.isEditMode,
+                                onClick = { activeSheet = EditorSheetKind.ACCOUNT },
+                            )
+
+                            if (!state.isEditMode && state.kind == OperationKind.TRANSFER) {
+                                HorizontalDivider(
+                                    color = palette.divider,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                EditorParameterRow(
+                                    icon = SakutaIcons.Transfer,
+                                    label = "На счёт",
+                                    value = selectedTargetAccountName,
+                                    enabled = accounts.size >= 2,
+                                    showChevron = true,
+                                    onClick = { activeSheet = EditorSheetKind.TARGET_ACCOUNT },
+                                )
+                            }
+
+                            if (state.kind != OperationKind.TRANSFER && state.kind != OperationKind.REFUND) {
+                                HorizontalDivider(
+                                    color = palette.divider,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                EditorParameterRow(
+                                    icon = SakutaIcons.CategoryGrid,
+                                    label = "Категория",
+                                    value = selectedCategoryName,
+                                    enabled = true,
+                                    showChevron = true,
+                                    onClick = { activeSheet = EditorSheetKind.CATEGORY },
+                                )
+                            }
+
+                            HorizontalDivider(
+                                color = palette.divider,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                            EditorParameterRow(
+                                icon = SakutaIcons.Calendar,
+                                label = "Дата",
+                                value = dateDisplayValue,
+                                enabled = true,
+                                showChevron = true,
+                                onClick = { activeSheet = EditorSheetKind.DATE },
+                            )
+
+                            HorizontalDivider(
+                                color = palette.divider,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                            EditorParameterRow(
+                                icon = SakutaIcons.Comment,
+                                label = "Комментарий",
+                                value = noteDisplayValue,
+                                valueMuted = state.note.isBlank(),
+                                enabled = true,
+                                showChevron = true,
+                                onClick = { activeSheet = EditorSheetKind.NOTE },
+                            )
+
+                            if (!state.isEditMode && state.kind == OperationKind.TRANSFER) {
+                                HorizontalDivider(
+                                    color = palette.divider,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                                EditorParameterRow(
+                                    icon = SakutaIcons.ExpenseArrow,
+                                    label = "Комиссия",
+                                    value = feeDisplayValue,
+                                    valueMuted = state.feeRaw.isBlank(),
+                                    enabled = true,
+                                    showChevron = true,
+                                    onClick = { activeSheet = EditorSheetKind.FEE },
+                                )
+                            }
+                        }
+                    }
+
+                    // Edit-mode actions (Refund / Cancel) remain explicitly accessible.
+                    if (state.isEditMode && state.editingOperationId != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (state.kind == OperationKind.EXPENSE) {
+                                OutlinedButton(
+                                    onClick = { showRefundDialog = true },
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Text("Возврат", color = palette.primaryText)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onCancelOperation,
+                                enabled = !state.isSaving && state.conflict !is EditorConflict.GenerationMismatch,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text("Отменить", color = palette.primaryText)
+                            }
+                        }
+                    }
+                }
+
+                // Bottom-anchored numeric keypad + Save button with clear 24–28dp separation on standard screens.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp, bottom = 10.dp),
+                ) {
+                    if (!hideKeypadForTextInput) {
+                        MonochromeNumericKeypad(
+                            keyHeight = keyHeight,
+                            onKeyPress = applyKeypadKey,
+                        )
+                        Spacer(modifier = Modifier.height(keypadToSaveGap))
+                    }
+
                     Button(
                         onClick = onSubmit,
                         enabled = !saveBlocked,
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        shape = RoundedCornerShape(27.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.primaryAccent,
+                            contentColor = palette.onPrimaryAccent,
+                            disabledContainerColor = palette.glassKey,
+                            disabledContentColor = palette.tertiaryText,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp),
                     ) {
                         Text(
                             text = if (state.isSaving) "Сохранение…" else "Сохранить",
@@ -256,375 +704,184 @@ fun OperationEditorScreen(
                     }
                 }
             }
-        },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = SakutaSpacing.lg, vertical = SakutaSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(SakutaSpacing.md),
-        ) {
-            state.conflict?.let { conflict ->
-                item(key = "conflict_banner") {
-                    LiquidGlassSurface(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = SakutaRadii.card,
-                        intensity = GlassIntensity.MODERATE,
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(SakutaSpacing.lg),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = when (conflict) {
-                                    is EditorConflict.VersionConflict -> conflict.message
-                                    is EditorConflict.GenerationMismatch -> conflict.message
-                                },
-                                color = palette.primaryText,
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                            if (conflict is EditorConflict.VersionConflict) {
-                                OutlinedButton(
-                                    onClick = onReloadConflict,
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text("Перечитать запись")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        }
+    }
 
-            // Segmented operation type switcher
-            if (!state.isEditMode) {
-                item(key = "kind_selector") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.secondarySurface)
-                            .padding(3.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            listOf(
-                                OperationKind.EXPENSE to "Расход",
-                                OperationKind.INCOME to "Доход",
-                                OperationKind.TRANSFER to "Перевод",
-                            ).forEach { (kind, label) ->
-                                val selected = state.kind == kind
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 42.dp)
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .background(if (selected) palette.primaryAccent else Color.Transparent)
-                                        .pressScaleClickable { onKindChange(kind) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) palette.onPrimaryAccent else palette.secondaryText,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Large centered editable amount field with cursor, selection, in-place edits, and explicit paste (TD-05)
-            item(key = "amount_hero") {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val signPrefix = when (state.kind) {
-                        OperationKind.EXPENSE, OperationKind.FEE -> "−"
-                        OperationKind.INCOME, OperationKind.REFUND -> "+"
-                        OperationKind.TRANSFER -> ""
-                    }
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (amountMasked) {
-                            Text(
-                                text = SakutaFormatters.MASKED_AMOUNT,
-                                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 36.sp, lineHeight = 42.sp).tabular(),
-                                color = palette.primaryText,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.semantics { contentDescription = "Сумма скрыта" },
-                            )
-                        } else {
-                            if (signPrefix.isNotEmpty() && amountFieldValue.text.isNotEmpty()) {
-                                Text(
-                                    text = signPrefix,
-                                    style = MaterialTheme.typography.headlineLarge.copy(fontSize = 36.sp, lineHeight = 42.sp).tabular(),
-                                    color = palette.primaryText,
-                                )
-                            }
-                            // Suppress platform IME while keeping native cursor, selection handles, and Copy/Paste menu.
-                            InterceptPlatformTextInput(
-                                interceptor = { _, _ -> awaitCancellation() },
-                            ) {
-                                BasicTextField(
-                                    value = amountFieldValue,
-                                    onValueChange = { incoming ->
-                                        amountFieldValue = incoming
-                                        if (incoming.text != state.amountRaw) {
-                                            onAmountChange(incoming.text)
-                                        }
-                                    },
-                                    singleLine = true,
-                                    textStyle = MaterialTheme.typography.headlineLarge
-                                        .copy(
-                                            fontSize = 36.sp,
-                                            lineHeight = 42.sp,
-                                            color = palette.primaryText,
-                                            textAlign = TextAlign.Center,
-                                        )
-                                        .tabular(),
-                                    cursorBrush = SolidColor(palette.primaryText),
-                                    modifier = Modifier
-                                        .width(IntrinsicSize.Min)
-                                        .widthIn(min = 92.dp, max = 260.dp)
-                                        .semantics { contentDescription = "Сумма операции в сомах" },
-                                    decorationBox = { innerTextField ->
-                                        Box(contentAlignment = Alignment.Center) {
-                                            if (amountFieldValue.text.isEmpty()) {
-                                                Text(
-                                                    text = "0,00",
-                                                    style = MaterialTheme.typography.headlineLarge
-                                                        .copy(fontSize = 36.sp, lineHeight = 42.sp)
-                                                        .tabular(),
-                                                    color = palette.tertiaryText,
-                                                    textAlign = TextAlign.Center,
-                                                )
-                                            }
-                                            innerTextField()
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(
-                            text = "сом",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = palette.secondaryText,
-                            modifier = Modifier.padding(bottom = 4.dp),
+    // ---- Modal Pickers for Account, Target Account, Category, Date, Note, Fee ----
+    when (activeSheet) {
+        EditorSheetKind.ACCOUNT -> {
+            ModalBottomSheet(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                contentColor = palette.primaryText,
+            ) {
+                EditorOptionSheet(
+                    title = if (state.kind == OperationKind.TRANSFER) "Со счёта" else "Выберите счёт",
+                    options = accounts.map { acc ->
+                        Triple(
+                            acc.id,
+                            if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name,
+                            state.accountId == acc.id,
                         )
-                    }
-
-                    if (amountMasked) {
-                        TextButton(onClick = { revealMaskedEditAmount = true }) {
-                            Text("Показать и изменить сумму")
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(palette.secondarySurface)
-                                .pressScaleClickable { applyExplicitPaste() }
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = "Вставить из буфера",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.secondaryText,
-                            )
-                        }
-                    }
-
-                    val displayedError = state.error ?: state.liveAmountError
-                    displayedError?.let { err ->
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.primaryText,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-
-            // Account selector
-            if (!state.isEditMode) {
-                item(key = "account_selector") {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (state.kind == OperationKind.TRANSFER) "Со счёта" else "Счёт",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.secondaryText,
-                        )
-                        if (accounts.isEmpty()) {
-                            Text(
-                                text = "Нет доступных активных счетов. Создайте счёт на вкладке «Счета».",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.primaryText,
-                            )
-                        } else {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                accounts.forEach { acc ->
-                                    FilterChip(
-                                        selected = state.accountId == acc.id,
-                                        onClick = { onAccountChange(acc.id) },
-                                        label = { Text(if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (state.kind == OperationKind.TRANSFER) {
-                    item(key = "target_account_selector") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("На счёт", style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText)
-                            val targetCandidates = accounts.filter { it.id != state.accountId }
-                            if (targetCandidates.isEmpty()) {
-                                Text(
-                                    text = "Для перевода между счетами нужно минимум два активных счёта.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.secondaryText,
-                                )
-                            } else {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    targetCandidates.forEach { acc ->
-                                        FilterChip(
-                                            selected = state.targetAccountId == acc.id,
-                                            onClick = { onTargetAccountChange(acc.id) },
-                                            label = { Text(if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "fee_field") {
-                        OutlinedTextField(
-                            value = state.feeRaw,
-                            onValueChange = onFeeChange,
-                            label = { Text("Комиссия (необязательно)") },
-                            placeholder = { Text("0,00") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(SakutaRadii.field),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
-
-            // Compact Date row
-            item(key = "date_selector") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = SakutaFormatters.formatFullDate(state.occurredOn),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = palette.primaryText,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        FilterChip(
-                            selected = state.occurredOn == today,
-                            onClick = { onDateChange(today) },
-                            label = { Text("Сегодня") },
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(palette.secondarySurface)
-                                .pressScaleClickable { onDateChange(state.occurredOn.minusDays(1)) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(SakutaIcons.ChevronLeft, contentDescription = "Предыдущий день", tint = palette.primaryText, modifier = Modifier.size(16.dp))
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(palette.secondarySurface)
-                                .pressScaleClickable { onDateChange(state.occurredOn.plusDays(1)) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(SakutaIcons.ChevronRight, contentDescription = "Следующий день", tint = palette.primaryText, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-            }
-
-            // Categories
-            if (state.kind != OperationKind.TRANSFER && state.kind != OperationKind.REFUND) {
-                item(key = "category_selector") {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Категория", style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = state.categoryId == null,
-                                onClick = { onCategoryChange(null) },
-                                label = { Text("Без категории") },
-                            )
-                            filteredCategories.forEach { cat ->
-                                FilterChip(
-                                    selected = state.categoryId == cat.id,
-                                    onClick = { onCategoryChange(cat.id) },
-                                    label = { Text(cat.name) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Note
-            item(key = "note_field") {
-                OutlinedTextField(
-                    value = state.note,
-                    onValueChange = onNoteChange,
-                    placeholder = { Text("Комментарий") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(SakutaRadii.field),
-                    modifier = Modifier.fillMaxWidth(),
+                    },
+                    onSelect = { id ->
+                        onAccountChange(id)
+                        activeSheet = EditorSheetKind.NONE
+                    },
                 )
             }
+        }
 
-            if (state.isEditMode && state.editingOperationId != null) {
-                item(key = "edit_actions") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (state.kind == OperationKind.EXPENSE) {
-                            OutlinedButton(
-                                onClick = { showRefundDialog = true },
-                                shape = RoundedCornerShape(18.dp),
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            ) { Text("Возврат") }
-                        }
-                        OutlinedButton(
-                            onClick = onCancelOperation,
-                            enabled = !state.isSaving && state.conflict !is EditorConflict.GenerationMismatch,
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) { Text("Отменить") }
-                    }
-                }
+        EditorSheetKind.TARGET_ACCOUNT -> {
+            val targets = accounts.filter { it.id != state.accountId }
+            ModalBottomSheet(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                contentColor = palette.primaryText,
+            ) {
+                EditorOptionSheet(
+                    title = "На счёт",
+                    options = targets.map { acc ->
+                        Triple(
+                            acc.id,
+                            if (acc.hiddenOnHome) "${acc.name} (скрыт)" else acc.name,
+                            state.targetAccountId == acc.id,
+                        )
+                    },
+                    onSelect = { id ->
+                        onTargetAccountChange(id)
+                        activeSheet = EditorSheetKind.NONE
+                    },
+                )
             }
         }
+
+        EditorSheetKind.CATEGORY -> {
+            ModalBottomSheet(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                contentColor = palette.primaryText,
+            ) {
+                EditorOptionSheet(
+                    title = "Категория",
+                    options = buildList {
+                        add(Triple("__none__", "Без категории", state.categoryId == null))
+                        filteredCategories.forEach { cat ->
+                            add(Triple(cat.id, cat.name, state.categoryId == cat.id))
+                        }
+                    },
+                    onSelect = { id ->
+                        onCategoryChange(if (id == "__none__") null else id)
+                        activeSheet = EditorSheetKind.NONE
+                    },
+                )
+            }
+        }
+
+        EditorSheetKind.DATE -> {
+            ModalBottomSheet(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                contentColor = palette.primaryText,
+            ) {
+                EditorCalendarSheet(
+                    selectedDate = state.occurredOn,
+                    today = today,
+                    onSelectDate = { picked ->
+                        onDateChange(picked)
+                        activeSheet = EditorSheetKind.NONE
+                    },
+                )
+            }
+        }
+
+        EditorSheetKind.NOTE -> {
+            var draftNote by remember(state.note) { mutableStateOf(state.note) }
+            AlertDialog(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                titleContentColor = palette.primaryText,
+                textContentColor = palette.secondaryText,
+                title = { Text("Комментарий") },
+                text = {
+                    OutlinedTextField(
+                        value = draftNote,
+                        onValueChange = { draftNote = it },
+                        placeholder = { Text("Например: кофе, продукты") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(SakutaRadii.field),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onNoteChange(draftNote)
+                            activeSheet = EditorSheetKind.NONE
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.primaryAccent,
+                            contentColor = palette.onPrimaryAccent,
+                        ),
+                    ) {
+                        Text("Готово")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { activeSheet = EditorSheetKind.NONE }) {
+                        Text("Отмена", color = palette.secondaryText)
+                    }
+                },
+            )
+        }
+
+        EditorSheetKind.FEE -> {
+            var draftFee by remember(state.feeRaw) { mutableStateOf(state.feeRaw) }
+            AlertDialog(
+                onDismissRequest = { activeSheet = EditorSheetKind.NONE },
+                containerColor = palette.glassCard,
+                titleContentColor = palette.primaryText,
+                textContentColor = palette.secondaryText,
+                title = { Text("Комиссия (сом)") },
+                text = {
+                    OutlinedTextField(
+                        value = draftFee,
+                        onValueChange = { draftFee = it },
+                        placeholder = { Text("0,00") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(SakutaRadii.field),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onFeeChange(draftFee)
+                            activeSheet = EditorSheetKind.NONE
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.primaryAccent,
+                            contentColor = palette.onPrimaryAccent,
+                        ),
+                    ) {
+                        Text("Готово")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            onFeeChange("")
+                            activeSheet = EditorSheetKind.NONE
+                        },
+                    ) {
+                        Text("Очистить", color = palette.secondaryText)
+                    }
+                },
+            )
+        }
+
+        EditorSheetKind.NONE -> Unit
     }
 
     // Draft conflict dialog (TD-04/12): never silently discard unfinished draft or ignore requested kind.
@@ -656,6 +913,9 @@ fun OperationEditorScreen(
         }
         AlertDialog(
             onDismissRequest = onClose,
+            containerColor = palette.glassCard,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.secondaryText,
             title = { Text("Незавершённый черновик") },
             text = {
                 Text(
@@ -663,13 +923,19 @@ fun OperationEditorScreen(
                 )
             },
             confirmButton = {
-                Button(onClick = onResumeDraftConflict) {
+                Button(
+                    onClick = onResumeDraftConflict,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primaryAccent,
+                        contentColor = palette.onPrimaryAccent,
+                    ),
+                ) {
                     Text("Продолжить")
                 }
             },
             dismissButton = {
                 TextButton(onClick = onDiscardDraftConflict) {
-                    Text("Начать новое")
+                    Text("Начать новое", color = palette.primaryText)
                 }
             },
         )
@@ -680,6 +946,9 @@ fun OperationEditorScreen(
         var refundNote by rememberSaveable { mutableStateOf("Возврат") }
         AlertDialog(
             onDismissRequest = { showRefundDialog = false },
+            containerColor = palette.glassCard,
+            titleContentColor = palette.primaryText,
+            textContentColor = palette.secondaryText,
             title = { Text("Оформить возврат") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -698,28 +967,406 @@ fun OperationEditorScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    onCreateRefund(
-                        state.editingOperationId,
-                        refundAmount,
-                        today,
-                        refundNote,
-                        state.capturedGeneration,
-                        state.capturedVersion,
-                    )
-                    showRefundDialog = false
-                    onAfterSaveClose()
-                }) { Text("Добавить возврат") }
+                Button(
+                    onClick = {
+                        onCreateRefund(
+                            state.editingOperationId,
+                            refundAmount,
+                            today,
+                            refundNote,
+                            state.capturedGeneration,
+                            state.capturedVersion,
+                        )
+                        showRefundDialog = false
+                        onAfterSaveClose()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.primaryAccent,
+                        contentColor = palette.onPrimaryAccent,
+                    ),
+                ) { Text("Добавить возврат") }
             },
             dismissButton = {
-                TextButton(onClick = { showRefundDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showRefundDialog = false }) {
+                    Text("Отмена", color = palette.secondaryText)
+                }
             },
         )
     }
 }
 
 @Composable
+private fun EditorKindSegmentedCapsule(
+    selected: OperationKind,
+    onSelect: (OperationKind) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalSakutaPalette.current
+    LiquidGlassSurface(
+        modifier = modifier,
+        cornerRadius = 24.dp,
+        intensity = GlassIntensity.SUBTLE,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            listOf(
+                OperationKind.EXPENSE to "Расход",
+                OperationKind.INCOME to "Доход",
+                OperationKind.TRANSFER to "Перевод",
+            ).forEach { (kind, label) ->
+                val isSelected = selected == kind
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(21.dp))
+                        .background(if (isSelected) palette.primaryAccent else Color.Transparent)
+                        .pressScaleClickable(scaleOnPress = 0.97f) { onSelect(kind) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isSelected) palette.onPrimaryAccent else palette.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorParameterRow(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    enabled: Boolean,
+    showChevron: Boolean,
+    valueMuted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    val fontScale = LocalDensity.current.fontScale
+    val rowModifier = Modifier
+        .fillMaxWidth()
+        .heightIn(min = 50.dp)
+        .then(
+            if (enabled) {
+                Modifier.pressScaleClickable(scaleOnPress = 0.985f) { onClick() }
+            } else {
+                Modifier
+            },
+        )
+        .padding(horizontal = 16.dp, vertical = 12.dp)
+        .semantics(mergeDescendants = true) {
+            contentDescription = "$label: $value"
+        }
+
+    if (fontScale >= 1.25f) {
+        Column(
+            modifier = rowModifier,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = palette.secondaryText,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.secondaryText,
+                    modifier = Modifier.weight(1f),
+                )
+                if (showChevron) {
+                    Icon(
+                        imageVector = SakutaIcons.ChevronRight,
+                        contentDescription = null,
+                        tint = palette.tertiaryText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
+                color = if (valueMuted) palette.tertiaryText else palette.primaryText,
+                modifier = Modifier.padding(start = 28.dp),
+            )
+        }
+    } else {
+        Row(
+            modifier = rowModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.secondaryText,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = palette.secondaryText,
+                maxLines = 1,
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
+                color = if (valueMuted) palette.tertiaryText else palette.primaryText,
+                textAlign = TextAlign.End,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (showChevron) {
+                Icon(
+                    imageVector = SakutaIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = palette.tertiaryText,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorOptionSheet(
+    title: String,
+    options: List<Triple<String, String, Boolean>>,
+    onSelect: (String) -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            color = palette.primaryText,
+            modifier = Modifier.padding(bottom = 6.dp),
+        )
+        options.forEachIndexed { idx, (id, label, selected) ->
+            if (idx > 0) HorizontalDivider(color = palette.divider)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .pressScaleClickable { onSelect(id) }
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = palette.primaryText,
+                    modifier = Modifier.weight(1f),
+                )
+                if (selected) {
+                    Icon(
+                        imageVector = SakutaIcons.Check,
+                        contentDescription = "Выбрано",
+                        tint = palette.primaryText,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun EditorCalendarSheet(
+    selectedDate: LocalDate,
+    today: LocalDate,
+    onSelectDate: (LocalDate) -> Unit,
+) {
+    val palette = LocalSakutaPalette.current
+    var visibleMonth by remember(selectedDate) { mutableStateOf(YearMonth.from(selectedDate)) }
+    val daysOfWeek = listOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Дата операции",
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.primaryText,
+            )
+            OutlinedButton(
+                onClick = { onSelectDate(today) },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Сегодня", color = palette.primaryText)
+            }
+        }
+
+        // Quick day step controls + current selected full date
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LiquidGlassKeySurface(
+                onClick = { onSelectDate(selectedDate.minusDays(1)) },
+                cornerRadius = 24.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Предыдущий день" },
+            ) {
+                Icon(SakutaIcons.ChevronLeft, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(18.dp))
+            }
+            Text(
+                text = SakutaFormatters.formatFullDate(selectedDate),
+                style = MaterialTheme.typography.titleSmall,
+                color = palette.primaryText,
+            )
+            LiquidGlassKeySurface(
+                onClick = { onSelectDate(selectedDate.plusDays(1)) },
+                cornerRadius = 24.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Следующий день" },
+            ) {
+                Icon(SakutaIcons.ChevronRight, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        // Month header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LiquidGlassKeySurface(
+                onClick = { visibleMonth = visibleMonth.minusMonths(1) },
+                cornerRadius = 24.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Предыдущий месяц" },
+            ) {
+                Icon(SakutaIcons.ChevronLeft, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(16.dp))
+            }
+            Text(
+                text = SakutaFormatters.formatMonth(visibleMonth),
+                style = MaterialTheme.typography.titleSmall,
+                color = palette.primaryText,
+            )
+            LiquidGlassKeySurface(
+                onClick = { visibleMonth = visibleMonth.plusMonths(1) },
+                cornerRadius = 24.dp,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "Следующий месяц" },
+            ) {
+                Icon(SakutaIcons.ChevronRight, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(16.dp))
+            }
+        }
+
+        // Weekday labels
+        Row(modifier = Modifier.fillMaxWidth()) {
+            daysOfWeek.forEach { dayName ->
+                Text(
+                    text = dayName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.tertiaryText,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        // Calendar grid
+        val firstOfMonth = visibleMonth.atDay(1)
+        val leadingEmpty = firstOfMonth.dayOfWeek.value - 1 // Monday = 1 -> 0 leading
+        val totalDays = visibleMonth.lengthOfMonth()
+        val cells = leadingEmpty + totalDays
+        val weeks = (cells + 6) / 7
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (week in 0 until weeks) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    for (dow in 0 until 7) {
+                        val cellIndex = week * 7 + dow
+                        val dayNum = cellIndex - leadingEmpty + 1
+                        if (dayNum in 1..totalDays) {
+                            val date = visibleMonth.atDay(dayNum)
+                            val isSelected = date == selectedDate
+                            val isToday = date == today
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(40.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isSelected -> palette.primaryAccent
+                                            isToday -> palette.glassKey
+                                            else -> Color.Transparent
+                                        },
+                                    )
+                                    .pressScaleClickable { onSelectDate(date) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = dayNum.toString(),
+                                    style = MaterialTheme.typography.bodyMedium.tabular(),
+                                    fontWeight = if (isSelected || isToday) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) palette.onPrimaryAccent else palette.primaryText,
+                                )
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f).height(40.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+}
+
+@Composable
 private fun MonochromeNumericKeypad(
+    keyHeight: Dp,
     onKeyPress: (String) -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
@@ -729,28 +1376,26 @@ private fun MonochromeNumericKeypad(
         listOf("7", "8", "9"),
         listOf(",", "0", "⌫"),
     )
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 row.forEach { key ->
-                    Box(
+                    LiquidGlassKeySurface(
+                        onClick = { onKeyPress(key) },
+                        cornerRadius = 16.dp,
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.surface)
-                            .pressScaleClickable(scaleOnPress = 0.95f) { onKeyPress(key) },
-                        contentAlignment = Alignment.Center,
+                            .height(keyHeight),
                     ) {
                         if (key == "⌫") {
                             Icon(
                                 imageVector = SakutaIcons.Backspace,
                                 contentDescription = "Удалить символ",
                                 tint = palette.primaryText,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(21.dp),
                             )
                         } else {
                             Text(

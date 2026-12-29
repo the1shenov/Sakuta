@@ -517,4 +517,126 @@ object SakutaIcons {
             }
         }
     }
+
+    val Clipboard: ImageVector by lazy {
+        icon("Clipboard") {
+            strokePath {
+                moveTo(9f, 5f)
+                horizontalLineTo(7f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 5.5f, 6.5f)
+                verticalLineTo(19f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 7f, 20.5f)
+                horizontalLineTo(17f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 18.5f, 19f)
+                verticalLineTo(6.5f)
+                arcTo(1.5f, 1.5f, 0f, false, false, 17f, 5f)
+                horizontalLineTo(15f)
+                moveTo(9.5f, 3.5f)
+                horizontalLineTo(14.5f)
+                arcTo(1f, 1f, 0f, false, true, 15.5f, 4.5f)
+                verticalLineTo(6f)
+                arcTo(1f, 1f, 0f, false, true, 14.5f, 7f)
+                horizontalLineTo(9.5f)
+                arcTo(1f, 1f, 0f, false, true, 8.5f, 6f)
+                verticalLineTo(4.5f)
+                arcTo(1f, 1f, 0f, false, true, 9.5f, 3.5f)
+                close()
+            }
+        }
+    }
+
+    val CategoryGrid: ImageVector by lazy {
+        icon("CategoryGrid") {
+            strokePath {
+                moveTo(4.5f, 5.5f)
+                arcTo(1f, 1f, 0f, false, true, 5.5f, 4.5f)
+                horizontalLineTo(9.5f)
+                arcTo(1f, 1f, 0f, false, true, 10.5f, 5.5f)
+                verticalLineTo(9.5f)
+                arcTo(1f, 1f, 0f, false, true, 9.5f, 10.5f)
+                horizontalLineTo(5.5f)
+                arcTo(1f, 1f, 0f, false, true, 4.5f, 9.5f)
+                close()
+                moveTo(13.5f, 5.5f)
+                arcTo(1f, 1f, 0f, false, true, 14.5f, 4.5f)
+                horizontalLineTo(18.5f)
+                arcTo(1f, 1f, 0f, false, true, 19.5f, 5.5f)
+                verticalLineTo(9.5f)
+                arcTo(1f, 1f, 0f, false, true, 18.5f, 10.5f)
+                horizontalLineTo(14.5f)
+                arcTo(1f, 1f, 0f, false, true, 13.5f, 9.5f)
+                close()
+                moveTo(4.5f, 14.5f)
+                arcTo(1f, 1f, 0f, false, true, 5.5f, 13.5f)
+                horizontalLineTo(9.5f)
+                arcTo(1f, 1f, 0f, false, true, 10.5f, 14.5f)
+                verticalLineTo(18.5f)
+                arcTo(1f, 1f, 0f, false, true, 9.5f, 19.5f)
+                horizontalLineTo(5.5f)
+                arcTo(1f, 1f, 0f, false, true, 4.5f, 18.5f)
+                close()
+                moveTo(13.5f, 14.5f)
+                arcTo(1f, 1f, 0f, false, true, 14.5f, 13.5f)
+                horizontalLineTo(18.5f)
+                arcTo(1f, 1f, 0f, false, true, 19.5f, 14.5f)
+                verticalLineTo(18.5f)
+                arcTo(1f, 1f, 0f, false, true, 18.5f, 19.5f)
+                horizontalLineTo(14.5f)
+                arcTo(1f, 1f, 0f, false, true, 13.5f, 18.5f)
+                close()
+            }
+        }
+    }
+
+    val Calendar: ImageVector by lazy {
+        icon("Calendar") {
+            strokePath {
+                moveTo(4.5f, 7.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 6f, 6f)
+                horizontalLineTo(18f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 19.5f, 7.5f)
+                verticalLineTo(18.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 18f, 20f)
+                horizontalLineTo(6f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 4.5f, 18.5f)
+                close()
+                moveTo(8f, 4f)
+                verticalLineTo(7f)
+                moveTo(16f, 4f)
+                verticalLineTo(7f)
+                moveTo(4.5f, 10.5f)
+                horizontalLineTo(19.5f)
+            }
+        }
+    }
+
+    val Comment: ImageVector by lazy {
+        icon("Comment") {
+            strokePath {
+                moveTo(5.5f, 5.5f)
+                horizontalLineTo(18.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 20f, 7f)
+                verticalLineTo(15f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 18.5f, 16.5f)
+                horizontalLineTo(10f)
+                lineTo(6f, 19.5f)
+                verticalLineTo(16.5f)
+                horizontalLineTo(5.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 4f, 15f)
+                verticalLineTo(7f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 5.5f, 5.5f)
+                close()
+            }
+        }
+    }
+
+    val Check: ImageVector by lazy {
+        icon("Check") {
+            strokePath {
+                moveTo(5f, 12.5f)
+                lineTo(9.8f, 17.2f)
+                lineTo(19f, 7.5f)
+            }
+        }
+    }
 }
