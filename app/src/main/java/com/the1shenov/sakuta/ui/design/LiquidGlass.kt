@@ -218,6 +218,10 @@ private fun Modifier.graphiteFinish(
         listOf(shine.copy(alpha = if (dark) 0.07f * strength else 0.6f), Color.Transparent),
         center = Offset(size.width - r, size.height), radius = r + 36.dp.toPx(),
     )
+    val highlight = Brush.radialGradient(
+        listOf(shine.copy(alpha = 0.62f * strength), Color.Transparent),
+        center = Offset(r, 0f), radius = r + 12.dp.toPx(),
+    )
     val rim = Brush.linearGradient(
         0f to edge.copy(alpha = if (dark) 0.82f * strength else 0.18f),
         0.19f to edge.copy(alpha = 0.23f * strength),
@@ -232,9 +236,11 @@ private fun Modifier.graphiteFinish(
         drawRect(reflection)
         drawContent()
         if (size.minDimension > stroke) {
-            drawRoundRect(rim, topLeft = Offset(stroke / 2, stroke / 2),
-                size = Size(size.width - stroke, size.height - stroke),
-                cornerRadius = CornerRadius((r - stroke / 2).coerceAtLeast(0f)), style = Stroke(stroke))
+            val start = Offset(stroke / 2, stroke / 2)
+            val inset = Size(size.width - stroke, size.height - stroke)
+            val corner = CornerRadius((r - stroke / 2).coerceAtLeast(0f))
+            drawRoundRect(rim, start, inset, corner, style = Stroke(stroke))
+            drawRoundRect(highlight, start, inset, corner, style = Stroke(stroke))
         }
     }
 }

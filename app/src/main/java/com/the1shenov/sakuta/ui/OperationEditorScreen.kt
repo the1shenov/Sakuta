@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -78,6 +80,7 @@ import com.the1shenov.sakuta.domain.CategoryKind
 import com.the1shenov.sakuta.domain.MoneyParser
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.ui.design.GlassIntensity
+import com.the1shenov.sakuta.ui.design.Graphite
 import com.the1shenov.sakuta.ui.design.LiquidGlassKeySurface
 import com.the1shenov.sakuta.ui.design.LiquidGlassSurface
 import com.the1shenov.sakuta.ui.design.LocalSakutaPalette
@@ -100,7 +103,7 @@ private enum class EditorSheetKind {
     FEE,
 }
 
-@OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun OperationEditorScreen(
     state: OperationEditorState,
@@ -138,7 +141,7 @@ fun OperationEditorScreen(
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     var activeSheet by remember { mutableStateOf(EditorSheetKind.NONE) }
     var showRefundDialog by remember { mutableStateOf(false) }
-    var revealMaskedEditAmount by rememberSaveable(state.editingOperationId, hideBalances) {
+    var revealMaskedEditAmount by remember(state.editingOperationId, hideBalances, state.isEditMode) {
         mutableStateOf(!hideBalances || !state.isEditMode)
     }
     val amountMasked = state.isEditMode && hideBalances && !revealMaskedEditAmount
@@ -276,7 +279,7 @@ fun OperationEditorScreen(
         val keyHeight = when {
             maxHeight < 670.dp -> 48.dp
             maxHeight < 760.dp -> 50.dp
-            else -> 54.dp + ((maxHeight - 820.dp) / 10f).coerceIn(0.dp, 6.dp)
+            else -> 54.dp + ((maxHeight - 820.dp) / 10f).coerceIn(0.dp, 10.dp)
         }
         val keypadToSaveGap = if (maxHeight < 700.dp) 24.dp else 26.dp
         val scrollState = rememberScrollState()
@@ -324,11 +327,11 @@ fun OperationEditorScreen(
                         cornerRadius = 24.dp,
                         intensity = GlassIntensity.SUBTLE,
                     ) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            itemVerticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
@@ -562,7 +565,7 @@ fun OperationEditorScreen(
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.primaryAccent,
                         contentColor = palette.onPrimaryAccent,
-                        disabledContainerColor = palette.glassKey,
+                        disabledContainerColor = if (palette.isDark) Graphite.keyBottom else palette.glassKey,
                         disabledContentColor = palette.tertiaryText,
                     ),
                     modifier = Modifier
@@ -572,7 +575,7 @@ fun OperationEditorScreen(
                 ) {
                     Text(
                         text = if (state.isSaving) "Сохранение…" else "Сохранить",
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -815,7 +818,7 @@ fun OperationEditorScreen(
     }
 
     if (showRefundDialog && state.editingOperationId != null) {
-        var refundAmount by rememberSaveable { mutableStateOf(if (amountMasked) "" else state.amountRaw) }
+        var refundAmount by remember(state.editingOperationId, amountMasked) { mutableStateOf(if (amountMasked) "" else state.amountRaw) }
         var refundNote by rememberSaveable { mutableStateOf("Возврат") }
         AlertDialog(
             onDismissRequest = { showRefundDialog = false },
@@ -824,7 +827,8 @@ fun OperationEditorScreen(
             textContentColor = palette.secondaryText,
             title = { Text("Оформить возврат") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(
                         value = refundAmount,
                         onValueChange = { refundAmount = it },
@@ -888,7 +892,7 @@ private fun EditorMiddle(
         val footer = if (ordinary) (keyHeight * 0.73f).roundToPx() else 18.dp.roundToPx()
         val bottom = spacing + minOf(footer - spacing, extra / 3)
         val aroundAmount = height - amount.height - parameters.height - bottom
-        val top = if (ordinary) aroundAmount / 2 else aroundAmount * 2 / 5
+        val top = if (ordinary) aroundAmount * 56 / 100 else aroundAmount * 2 / 5
         layout(constraints.maxWidth, height) {
             amount.placeRelative(0, top)
             parameters.placeRelative(0, height - bottom - parameters.height)
@@ -997,7 +1001,8 @@ private fun EditorActions(refund: Boolean, enabled: Boolean, onRefund: () -> Uni
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val cancel = "Отменить операцию"
         val required = with(density) { measure.measure(cancel, label).size.width.toDp() } + 32.dp
-        if (refund && maxWidth >= required * 2 + 8.dp) {
+        val compact = maxWidth < 320.dp || density.fontScale >= 1.25f
+        if (refund && !compact && maxWidth >= required * 2 + 8.dp) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 action("Возврат", Modifier.weight(1f), onRefund)
                 action(cancel, Modifier.weight(1f), onCancel)
@@ -1099,7 +1104,7 @@ private fun EditorParameterRow(
                     imageVector = icon,
                     contentDescription = null,
                     tint = palette.primaryText,
-                    modifier = Modifier.size(26.dp),
+                    modifier = Modifier.size(28.dp),
                 )
                 Text(
                     text = label,
@@ -1107,7 +1112,7 @@ private fun EditorParameterRow(
                     color = palette.secondaryText,
                     modifier = Modifier.weight(1f),
                 )
-                if (showChevron) {
+                if (showChevron && enabled) {
                     Icon(
                         imageVector = SakutaIcons.ChevronRight,
                         contentDescription = null,
@@ -1118,7 +1123,7 @@ private fun EditorParameterRow(
             }
             Text(
                 text = value,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
                 fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
                 color = if (valueMuted) palette.secondaryText else palette.primaryText,
                 modifier = Modifier.padding(start = 36.dp),
@@ -1134,17 +1139,17 @@ private fun EditorParameterRow(
                 imageVector = icon,
                 contentDescription = null,
                 tint = palette.primaryText,
-                modifier = Modifier.size(26.dp),
+                modifier = Modifier.size(28.dp),
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
                 color = palette.secondaryText,
                 maxLines = 1,
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
                 fontWeight = if (valueMuted) FontWeight.Normal else FontWeight.Medium,
                 color = if (valueMuted) palette.secondaryText else palette.primaryText,
                 textAlign = TextAlign.End,
@@ -1152,7 +1157,7 @@ private fun EditorParameterRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (showChevron) {
+            if (showChevron && enabled) {
                 Icon(
                     imageVector = SakutaIcons.ChevronRight,
                     contentDescription = null,
@@ -1175,6 +1180,7 @@ private fun EditorOptionSheet(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1231,6 +1237,7 @@ private fun EditorCalendarSheet(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1241,6 +1248,7 @@ private fun EditorCalendarSheet(
         ) {
             Text(
                 text = "Дата операции",
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.titleMedium,
                 color = palette.primaryText,
             )
@@ -1270,6 +1278,8 @@ private fun EditorCalendarSheet(
             }
             Text(
                 text = SakutaFormatters.formatFullDate(selectedDate),
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.primaryText,
             )
@@ -1303,6 +1313,8 @@ private fun EditorCalendarSheet(
             }
             Text(
                 text = SakutaFormatters.formatMonth(visibleMonth),
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.titleSmall,
                 color = palette.primaryText,
             )
@@ -1416,7 +1428,7 @@ private fun MonochromeNumericKeypad(
                         } else {
                             Text(
                                 text = key,
-                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 26.sp, lineHeight = 30.sp).tabular(),
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 27.sp, lineHeight = 30.sp).tabular(),
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.primaryText,
                             )

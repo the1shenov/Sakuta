@@ -592,7 +592,7 @@ internal fun LiquidGlassBottomNavBar(
             ) {
                 val slotWidth = maxWidth / 5f
                 // Horizontal inset inside each slot guarantees a clean gap from the central "+" button.
-                val pillHorizontalInset = 5.dp
+                val pillHorizontalInset = if (slotWidth < 64.dp) 2.dp else 5.dp
                 val pillWidth = (slotWidth - pillHorizontalInset * 2).coerceAtLeast(36.dp)
                 val targetOffset = slotWidth * activeSlotIndex + pillHorizontalInset
                 val indicatorOffset by animateDpAsState(

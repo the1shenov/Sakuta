@@ -79,6 +79,7 @@ class Sakuta011UiTest {
     )
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun homeBalanceCardShowsOnlyTransferAndNavPlusHandlesShortAndLongPressExclusively() {
         var tab = SakutaTab.HOME
         var shortClicks = 0
@@ -128,6 +129,7 @@ class Sakuta011UiTest {
             }
         }
 
+        screenshot("home")
         // Balance card has Transfer capsule, and NO "Расход"/"Доход" buttons inside the balance card
         // (while MonthSummary still shows "Доходы" / "Расходы").
         composeRule.onNodeWithText("Перевод").assertIsDisplayed().performClick()
@@ -257,6 +259,11 @@ class Sakuta011UiTest {
         assertTrue("Gap in keys: $gap", gap in 0.49f..0.91f)
         assertTrue((bounds("save").top - keypad.bottom) / density in 24f..28f)
         val root = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+        val card = bounds("parameters")
+        assertTrue(card.top / root.height in 0.285f..0.315f)
+        assertTrue(card.bottom / root.height in 0.525f..0.555f)
+        assertTrue(bounds("amountGroup").center.y / root.height in 0.195f..0.225f)
+        assertTrue(keypad.top / root.height in 0.585f..0.605f)
         assertTrue(kotlin.math.abs(root.center.x - bounds("amountGroup").center.x) < 2f)
         println("Editor bounds $root group=${bounds("amountGroup")} card=${bounds("parameters")} keypad=$keypad")
         for (raw in listOf("", "0", "8", "17", "88", "1 234 567,89", "999999999,99", "")) {
@@ -274,6 +281,11 @@ class Sakuta011UiTest {
         assertEquals("85", editorState.amountRaw)
         composeRule.onNodeWithText("Сохранить").assertIsEnabled().performClick()
         assertEquals(1, submittedCount)
+
+        composeRule.onNodeWithText("Комментарий").performClick()
+        composeRule.onNodeWithTag("keypad", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithText("Готово").performClick()
+        composeRule.onNodeWithTag("keypad", useUnmergedTree = true).assertIsDisplayed()
 
         // Switch to Transfer -> shows both accounts & fee; same-account transfer blocks Save.
         composeRule.onNodeWithText("Перевод").performClick()
@@ -301,6 +313,7 @@ class Sakuta011UiTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Config(sdk = [35], qualifiers = "w320dp-h640dp-xxhdpi")
     fun operationEditorSupportsNarrow320dpLargeFont13xLongAmountAndLightTheme() {
         var hidden by mutableStateOf(false)
@@ -349,7 +362,12 @@ class Sakuta011UiTest {
 
         composeRule.onNodeWithContentDescription("Вставить из буфера").assertIsDisplayed()
         composeRule.onNodeWithText("Сохранить").assertIsEnabled()
-        checkAmount(state.amountRaw)
+        for (raw in listOf("0", "8", "17", "88", "1 234 567,89", "999999999,99")) {
+            state = state.copy(amountRaw = raw)
+            composeRule.waitForIdle()
+            checkAmount(raw)
+        }
+        screenshot("expense-compact")
         state = state.copy(kind = OperationKind.TRANSFER, targetAccountId = "acc_cash")
         composeRule.onNodeWithText("Комиссия").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("На счёт").performScrollTo().assertIsDisplayed()
@@ -357,7 +375,8 @@ class Sakuta011UiTest {
         composeRule.onNodeWithText("Отменить операцию").performScrollTo().assertIsDisplayed()
         val refund = composeRule.onNodeWithText("Возврат").fetchSemanticsNode().boundsInRoot
         val cancel = composeRule.onNodeWithText("Отменить операцию").fetchSemanticsNode().boundsInRoot
-        assertTrue(refund.bottom <= cancel.top)
+        screenshot("edit-compact")
+        assertTrue("refund=$refund cancel=$cancel", refund.bottom <= cancel.top)
         hidden = true
         composeRule.onNodeWithContentDescription("Сумма скрыта").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("digits", useUnmergedTree = true).assertDoesNotExist()
