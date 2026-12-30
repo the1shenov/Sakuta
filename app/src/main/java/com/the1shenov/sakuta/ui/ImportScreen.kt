@@ -83,8 +83,9 @@ internal fun ImportScreen(
         if (detail == null) onBack() else detail = null
     }
     BackHandler(enabled = index != null, onBack = back)
-    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360 ||
-        androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val widthPx = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width
+    val compact = widthPx < with(density) { 360.dp.roundToPx() } || density.fontScale > 1.15f
     val title = when (state.step) {
         ImportStep.SELECT -> if (compact) "Выписки" else "Выписки MBANK"
         ImportStep.READING -> "Чтение файла"

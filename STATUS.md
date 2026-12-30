@@ -1,6 +1,17 @@
 # STATUS — Sakuta
 
-Последнее обновление: 2026-12-30 (выпуск **0.1.1 / versionCode = 6**, ветка `fix/0.1.1-backup-ui` от `main` `8c4c9ab`)
+## S4.2 · 30.12.2026 · [PR #8](https://github.com/the1shenov/Sakuta/pull/8)
+
+- Локально Android ARM64, Node и isomorphic-git. Исходная копия чистая. После проверки истории main синхронизирован с fce9494, новая ветка s4.2/mbank-import. Рабочая версия сохранена по решению владельца. Context Mode доступен частично, диагностика указала на несовпадение конфигурации host при успешной проверке hook. Конфигурацию не меняли.
+- Закрытие [PR #7](https://github.com/the1shenov/Sakuta/pull/7) проверено. [CI 49343db](https://github.com/the1shenov/Sakuta/actions/runs/52596781715) прошёл 66/66, без ошибок и пропусков. [CI main](https://github.com/the1shenov/Sakuta/actions/runs/52618058795) и [подписанный выпуск](https://github.com/the1shenov/Sakuta/actions/runs/52618113604) успешны. Владелец принял визуальную проверку на Redmi.
+- Release 0.1.1 (6) проверен в Download и Documents/SakutaReleases/0.1.1-6. SHA-256 APK `7a7ab3df3c4bb79c57ed4fcb8908f9f48d2777f13e7d4c105ece502d0d6bdd3c`. Подписи v2/v3 корректны, сертификат совпадает с 0.1.0 (5) и эталоном RELEASING.md. Пакет com.the1shenov.sakuta, debuggable=false, INTERNET отсутствует.
+- Изменения в backup, importing, data, ui, тестах и выгрузке JUnit в android-debug.yml. [Аудит и границы поддержки](AUDIT-S42.md). Сборка в GitHub Actions выполняет `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease`. AndroidTest только собран. Эмулятор, connectedDebugAndroidTest, установка и подписание S4.2 не запускались.
+- [6878d3a](https://github.com/the1shenov/Sakuta/actions/runs/52640621075) код 0, HTML 83/83, lint 25. [56ca34f](https://github.com/the1shenov/Sakuta/actions/runs/52760077053) код 1, JUnit 91 успешный, 1 сбой, 0 пропусков. ImportCancelledException при отмене чтения прерывал родительскую корутину. Исправлено наследованием от CancellationException. На 320 dp при шрифте 130% заголовок сокращён до «Выписка». Добавлена проверка возврата до покупки в файле.
+- [2271c38](https://github.com/the1shenov/Sakuta/actions/runs/52760905042) код 0. [16 отчётов JUnit и HTML](https://github.com/the1shenov/Sakuta/actions/runs/52760905042/artifacts/18245611221) подтверждают 93 успешных, 0 сбоев, 0 пропусков. Все 66 исходных сценариев найдены по именам. Lint 26 предупреждений, из них одно новое ConfigurationScreenWidthHeight. В следующей правке использована ширина окна Compose. Итоговый прогон и APK доступны через [проверки текущей ветки](https://github.com/the1shenov/Sakuta/pull/8/checks).
+- Следующий шаг описан в [HANDOFF.md](HANDOFF.md). Нужны проверка на Redmi и уточнение обезличенного профиля банка.
+
+## Архив проверок 0.1.1 до слияния
+
 
 ## 1. Цель выпуска 0.1.1
 Закрыть окно гонки и предтранзакционной проверки страховочной копии в `FullLedgerBackupService.confirmRestore`, исправить два дефекта экрана резервной копии на Redmi (`activeOperationsCount` и вёрстка «Итоговый остаток»), обновить материал Liquid Glass в холодный графит и выполнить редизайн Главной (компактная карточка баланса + центрированный `+` с долгим тапом) и Редактора операции (опущенный вариант макета).
@@ -37,5 +48,4 @@
 - [Debug APK для 46f65d1](https://github.com/the1shenov/Sakuta/actions/runs/52595785700/artifacts/18174809996) имеет SHA-256 `2b12d730ee295dcf8f884645dd678771fb2476c90fc7305599027715bd17f188`. Для последующих коммитов сверять SHA-256 со своим запуском.
 - В [отчёте](https://github.com/the1shenov/Sakuta/actions/runs/52595785700/artifacts/18177076066) есть 5 PNG из Compose на Robolectric API 35. На 412×915 dp и масштабе 1,0 центр суммы на 20,1% высоты, карточка от 29,8% до 54,6%, начало клавиатуры на 59,7%. До первой клавиши 0,73 её высоты, перед сохранением 26 dp. На 320×640 dp при 1,3 видны дробная часть и валюта, действия перенесены в столбец.
 
-## 5. Следующее действие
-- Передача на независимый аудит и ручную проверку по [HANDOFF.md](HANDOFF.md). Установка и запуск на Redmi не выполнялись.
+
