@@ -1,17 +1,13 @@
 package com.the1shenov.sakuta.importing
 
 import org.xml.sax.Attributes
-import org.xml.sax.EntityResolver
-import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
-import javax.xml.parsers.SAXParserFactory
 
 /**
  * Streaming, zero-POI XLSX reader using JDK ZipInputStream + hardened SAXParser.
@@ -30,7 +26,7 @@ object XlsxStreamingReader {
             throw ImportFailureException(null, null, "Размер XLSX превышает лимит (${limits.maxFileBytes} байт)")
         }
         if (isCancelled()) throw ImportCancelledException()
-        verifyZipEndOfCentralDirectory(bytes)
+        val expectedCount = verifyZipEndOfCentralDirectory(bytes)
 
         val entries = LinkedHashMap<String, ByteArray>()
         val seenPaths = HashSet<String>()
@@ -52,10 +48,10 @@ object XlsxStreamingReader {
                     }
                     val normName = normalizeZipPath(entry.name)
                     if (normName.isEmpty() || normName.contains("..")) {
-                        throw ImportFailureException(null, null, "Недопустимый путь в архиве XLSX: ${entry.name}")
+                        throw ImportFailureException(null, null, "Недопустимый путь в архиве XLSX")
                     }
                     if (!seenPaths.add(normName.lowercase())) {
-                        throw ImportFailureException(null, null, "Дублирующийся путь в архиве XLSX: $normName")
+                        throw ImportFailureException(null, null, "Дублирующийся путь в архиве XLSX")
                     }
                     if (normName.equals("xl/vbaProject.bin", ignoreCase = true) ||
                         (normName.endsWith(".bin", ignoreCase = true) && normName.contains("vba", ignoreCase = true))
@@ -67,7 +63,9 @@ object XlsxStreamingReader {
                     }
 
                     // Always drain and count decompressed bytes, even for directory entries (zip-bomb defense).
+                    val keep = shouldKeepEntry(normName)
                     val content = readBoundedZipEntry(
+                        partLimit = limits.maxXmlPartBytes,
                         zis = zis,
                         alreadyRead = totalDecompressed,
                         maxTotal = limits.maxDecompressedBytes,
@@ -75,9 +73,9 @@ object XlsxStreamingReader {
                     )
                     totalDecompressed += content.size.toLong()
                     if (entry.isDirectory && content.isNotEmpty()) {
-                        throw ImportFailureException(null, null, "Каталог в архиве XLSX содержит данные: $normName")
+                        throw ImportFailureException(null, null, "Каталог в архиве XLSX содержит данные")
                     }
-                    if (!entry.isDirectory && shouldKeepEntry(normName)) {
+                    if (!entry.isDirectory && keep) {
                         entries[normName] = content
                     }
                     zis.closeEntry()
@@ -88,26 +86,26 @@ object XlsxStreamingReader {
         } catch (e: ImportCancelledException) {
             throw e
         } catch (e: Exception) {
-            throw ImportFailureException(null, null, "Повреждённый архив XLSX: ${e.message ?: "ошибка ZIP"}", e)
+            throw ImportFailureException(null, null, "Повреждённый архив XLSX", e)
         }
 
-        if (entryCount == 0 || !entries.containsKey("[Content_Types].xml") || !entries.containsKey("xl/workbook.xml")) {
+        if (entryCount != expectedCount || entryCount == 0 || !entries.containsKey("[Content_Types].xml") || !entries.containsKey("xl/workbook.xml")) {
             throw ImportFailureException(null, null, "Некорректный XLSX: отсутствуют обязательные части OOXML")
         }
 
         // Validate [Content_Types].xml and ALL .rels files (including worksheet .rels) for macros/external links.
-        validateContentTypes(entries.getValue("[Content_Types].xml"))
+        validateContentTypes(entries.getValue("[Content_Types].xml"), isCancelled)
         val workbookRels = LinkedHashMap<String, String>()
         for ((path, data) in entries) {
             if (path.endsWith(".rels", ignoreCase = true)) {
-                val rels = parseRelsFile(path, data)
+                val rels = parseRelsFile(data, isCancelled)
                 if (path.equals("xl/_rels/workbook.xml.rels", ignoreCase = true)) {
                     workbookRels.putAll(rels)
                 }
             }
         }
 
-        val workbookMeta = parseWorkbookXml(entries.getValue("xl/workbook.xml"))
+        val workbookMeta = parseWorkbookXml(entries.getValue("xl/workbook.xml"), limits, isCancelled)
         if (workbookMeta.sheets.isEmpty()) {
             throw ImportFailureException(null, null, "В файле XLSX нет листов")
         }
@@ -124,22 +122,28 @@ object XlsxStreamingReader {
         } ?: emptyList()
 
         val parsedSheets = ArrayList<ParsedSheet>(workbookMeta.sheets.size)
-        val totalCellsCounter = IntArray(1)
-        for ((index, sheetRef) in workbookMeta.sheets.withIndex()) {
+        val budget = SheetBudget(limits)
+        val usedSheets = hashSetOf<String>()
+        for (sheetRef in workbookMeta.sheets) {
             if (isCancelled()) throw ImportCancelledException()
-            val targetPath = resolveSheetPath(workbookRels[sheetRef.relId], index + 1)
+            val target = workbookRels[sheetRef.relId]
+                ?: throw ImportFailureException(sheetRef.name, null, "Не найдена связь с листом")
+            val targetPath = resolveSheetPath(target)
+            if (!targetPath.startsWith("xl/worksheets/") || !usedSheets.add(targetPath)) {
+                throw ImportFailureException(sheetRef.name, null, "Неоднозначная ссылка на лист")
+            }
             val sheetBytes = entries[targetPath]
                 ?: throw ImportFailureException(
                     sheetRef.name,
                     null,
-                    "Не найден XML листа ($targetPath)",
+                    "Не найден XML листа",
                 )
             val rows = parseWorksheet(
                 sheetName = sheetRef.name,
                 xmlBytes = sheetBytes,
                 sharedStrings = sharedStrings,
                 limits = limits,
-                totalCellsCounter = totalCellsCounter,
+                budget = budget,
                 isCancelled = isCancelled,
             )
             parsedSheets.add(
@@ -151,6 +155,9 @@ object XlsxStreamingReader {
             )
         }
 
+        if (entries.keys.any { it.startsWith("xl/worksheets/") && it.endsWith(".xml") && it !in usedSheets }) {
+            throw ImportFailureException(null, null, "В книге есть неучтённые листы")
+        }
         return ParsedWorkbook(
             format = SpreadsheetFormat.XLSX,
             sheets = parsedSheets,
@@ -162,12 +169,13 @@ object XlsxStreamingReader {
      * Verifies presence of ZIP End-Of-Central-Directory record so truncated ZIPs (e.g. missing
      * last 22 bytes) are rejected instead of silently accepted by ZipInputStream.
      */
-    private fun verifyZipEndOfCentralDirectory(bytes: ByteArray) {
+    private fun verifyZipEndOfCentralDirectory(bytes: ByteArray): Int {
+        fun short(i: Int) = (bytes[i].toInt() and 255) or ((bytes[i + 1].toInt() and 255) shl 8)
+        fun uint(i: Int) = short(i).toLong() + (short(i + 2).toLong() shl 16)
         if (bytes.size < 22) {
             throw ImportFailureException(null, null, "Повреждённый архив XLSX: файл слишком короткий")
         }
         val searchStart = (bytes.size - 65_557).coerceAtLeast(0)
-        var foundEocd = false
         for (i in (bytes.size - 22) downTo searchStart) {
             if (bytes[i] == EOCD_SIGNATURE[0] &&
                 bytes[i + 1] == EOCD_SIGNATURE[1] &&
@@ -176,14 +184,21 @@ object XlsxStreamingReader {
             ) {
                 val commentLen = (bytes[i + 20].toInt() and 0xFF) or ((bytes[i + 21].toInt() and 0xFF) shl 8)
                 if (i + 22 + commentLen == bytes.size) {
-                    foundEocd = true
+                    if (uint(i + 4) != 0L || short(i + 8) != short(i + 10) ||
+                        uint(i + 12) + uint(i + 16) != i.toLong()) break
+                    var offset = uint(i + 16).toInt()
+                    repeat(short(i + 10)) {
+                        if (offset + 46 > i || uint(offset) != 0x02014b50L) {
+                            throw ImportFailureException(null, null, "Повреждён центральный каталог ZIP")
+                        }
+                        offset += 46 + short(offset + 28) + short(offset + 30) + short(offset + 32)
+                    }
+                    if (offset == i) return short(i + 10)
                     break
                 }
             }
         }
-        if (!foundEocd) {
-            throw ImportFailureException(null, null, "Повреждённый архив XLSX: отсутствует или усечён центральный каталог ZIP")
-        }
+        throw ImportFailureException(null, null, "Повреждённый архив XLSX: отсутствует или усечён центральный каталог ZIP")
     }
 
     private fun shouldKeepEntry(path: String): Boolean {
@@ -197,8 +212,7 @@ object XlsxStreamingReader {
     private fun normalizeZipPath(raw: String): String =
         raw.replace('\\', '/').trimStart('/')
 
-    private fun resolveSheetPath(relTarget: String?, fallbackIndex1Based: Int): String {
-        if (relTarget.isNullOrBlank()) return "xl/worksheets/sheet$fallbackIndex1Based.xml"
+    private fun resolveSheetPath(relTarget: String): String {
         val clean = relTarget.replace('\\', '/').trimStart('/')
         return if (clean.startsWith("xl/")) clean else "xl/$clean"
     }
@@ -207,6 +221,7 @@ object XlsxStreamingReader {
         zis: InputStream,
         alreadyRead: Long,
         maxTotal: Long,
+        partLimit: Int,
         isCancelled: () -> Boolean,
     ): ByteArray {
         val out = ByteArrayOutputStream()
@@ -217,11 +232,11 @@ object XlsxStreamingReader {
             val n = zis.read(buf)
             if (n < 0) break
             running += n
-            if (running > maxTotal) {
+            if (running > maxTotal || out.size() + n > partLimit) {
                 throw ImportFailureException(
                     null,
                     null,
-                    "Превышен лимит распакованного размера XLSX ($maxTotal байт)",
+                    "Превышен лимит распакованной книги или её части",
                 )
             }
             out.write(buf, 0, n)
@@ -229,41 +244,10 @@ object XlsxStreamingReader {
         return out.toByteArray()
     }
 
-    private fun parseXmlHardened(xmlBytes: ByteArray, handler: DefaultHandler) {
-        // Explicit raw pre-check guarantees DTD/ENTITY rejection even if a platform SAX parser ignores Xerces features.
-        val headText = String(xmlBytes, 0, minOf(xmlBytes.size, 8192), StandardCharsets.UTF_8)
-        if (headText.contains("<!DOCTYPE", ignoreCase = true) || headText.contains("<!ENTITY", ignoreCase = true)) {
-            throw ImportFailureException(null, null, "DTD и внешние сущности в XML запрещены")
-        }
-
-        val factory = SAXParserFactory.newInstance().apply {
-            isNamespaceAware = true
-            isValidating = false
-            trySetFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            trySetFeature("http://xml.org/sax/features/external-general-entities", false)
-            trySetFeature("http://xml.org/sax/features/external-parameter-entities", false)
-            trySetFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-        }
-        val reader = factory.newSAXParser().xmlReader
-        reader.entityResolver = EntityResolver { _, _ ->
-            throw ImportFailureException(null, null, "Внешние сущности в XML запрещены")
-        }
-        reader.contentHandler = handler
-        reader.parse(InputSource(ByteArrayInputStream(xmlBytes)))
-    }
-
-    private fun SAXParserFactory.trySetFeature(name: String, value: Boolean) {
+    private fun validateContentTypes(xmlBytes: ByteArray, isCancelled: () -> Boolean) {
         try {
-            setFeature(name, value)
-        } catch (_: Exception) {
-            // Raw DOCTYPE/ENTITY pre-check + rejecting EntityResolver remain enforced.
-        }
-    }
-
-    private fun validateContentTypes(xmlBytes: ByteArray) {
-        try {
-            parseXmlHardened(
-                xmlBytes,
+            parseSheetXml(
+                xmlBytes, isCancelled,
                 object : DefaultHandler() {
                     override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes) {
                         val contentType = attrs.getValue("ContentType")?.lowercase().orEmpty()
@@ -280,31 +264,47 @@ object XlsxStreamingReader {
             throw e
         } catch (e: Exception) {
             unwrapImportException(e)?.let { throw it }
-            throw ImportFailureException(null, null, "Повреждён [Content_Types].xml: ${e.message ?: "ошибка XML"}", e)
+            throw ImportFailureException(null, null, "Повреждён [Content_Types].xml", e)
         }
     }
 
-    private data class SheetRef(val name: String, val relId: String?)
+    private data class SheetRef(val name: String, val relId: String)
     private data class WorkbookMeta(val isDate1904: Boolean, val sheets: List<SheetRef>)
 
-    private fun parseWorkbookXml(xmlBytes: ByteArray): WorkbookMeta {
+    private fun parseWorkbookXml(xmlBytes: ByteArray, limits: ImportLimits, isCancelled: () -> Boolean): WorkbookMeta {
+        var sawWorkbookProperties = false
         var isDate1904 = false
         val sheets = mutableListOf<SheetRef>()
         try {
-            parseXmlHardened(
-                xmlBytes,
+            parseSheetXml(
+                xmlBytes, isCancelled,
                 object : DefaultHandler() {
                     override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes) {
                         val name = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
                         when (name) {
                             "workbookPr" -> {
-                                val attr = attrs.getValue("date1904")
-                                isDate1904 = attr == "1" || attr.equals("true", ignoreCase = true)
+                                if (sawWorkbookProperties) {
+                                    throw ImportFailureException(null, null, "Повторяются свойства книги XLSX")
+                                }
+                                sawWorkbookProperties = true
+                                isDate1904 = when (attrs.getValue("date1904")) {
+                                    null, "0", "false" -> false
+                                    "1", "true" -> true
+                                    else -> throw ImportFailureException(null, null, "Неизвестная система дат XLSX")
+                                }
                             }
                             "sheet" -> {
                                 val sheetName = attrs.getValue("name") ?: "Лист ${sheets.size + 1}"
+                                val state = attrs.getValue("state")
+                                if (state != null && state != "visible") {
+                                    throw ImportFailureException(sheetName, null, "Скрытый лист или неизвестный режим видимости XLSX")
+                                }
                                 val rId = attrs.getValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
                                     ?: attrs.getValue("r:id")
+                                if (sheets.size >= limits.maxSheets || sheetName.isBlank() || sheetName.length > 64 ||
+                                    rId.isNullOrBlank() || sheets.any { it.name.equals(sheetName, true) }) {
+                                    throw ImportFailureException(null, null, "Неоднозначный лист или превышен лимит листов")
+                                }
                                 sheets.add(SheetRef(sheetName, rId))
                             }
                             "externalReference" -> {
@@ -318,16 +318,16 @@ object XlsxStreamingReader {
             throw e
         } catch (e: Exception) {
             unwrapImportException(e)?.let { throw it }
-            throw ImportFailureException(null, null, "Повреждён xl/workbook.xml: ${e.message ?: "ошибка XML"}", e)
+            throw ImportFailureException(null, null, "Повреждён xl/workbook.xml", e)
         }
         return WorkbookMeta(isDate1904 = isDate1904, sheets = sheets)
     }
 
-    private fun parseRelsFile(path: String, xmlBytes: ByteArray): Map<String, String> {
+    private fun parseRelsFile(xmlBytes: ByteArray, isCancelled: () -> Boolean): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         try {
-            parseXmlHardened(
-                xmlBytes,
+            parseSheetXml(
+                xmlBytes, isCancelled,
                 object : DefaultHandler() {
                     override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes) {
                         val name = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
@@ -340,10 +340,12 @@ object XlsxStreamingReader {
                                 type.contains("externalLink", ignoreCase = true) ||
                                 type.contains("vbaProject", ignoreCase = true)
                             ) {
-                                throw ImportFailureException(null, null, "Внешние связи и макросы в $path запрещены")
+                                throw ImportFailureException(null, null, "Внешние связи и макросы в XLSX запрещены")
                             }
                             if (id != null && target != null) {
-                                map[id] = target
+                                if (map.size >= 1024 || map.put(id, target) != null || ':' in target || target.startsWith("//")) {
+                                    throw ImportFailureException(null, null, "Неоднозначные связи в XLSX")
+                                }
                             }
                         }
                     }
@@ -353,7 +355,7 @@ object XlsxStreamingReader {
             throw e
         } catch (e: Exception) {
             unwrapImportException(e)?.let { throw it }
-            throw ImportFailureException(null, null, "Повреждён $path: ${e.message ?: "ошибка XML"}", e)
+            throw ImportFailureException(null, null, "Повреждены связи XLSX", e)
         }
         return map
     }
@@ -364,9 +366,10 @@ object XlsxStreamingReader {
         isCancelled: () -> Boolean,
     ): List<String> {
         val strings = ArrayList<String>()
+        var totalLength = 0
         try {
-            parseXmlHardened(
-                xmlBytes,
+            parseSheetXml(
+                xmlBytes, isCancelled,
                 object : DefaultHandler() {
                     private var inSi = false
                     private var inT = false
@@ -410,6 +413,10 @@ object XlsxStreamingReader {
                             "t" -> inT = false
                             "si" -> {
                                 inSi = false
+                                totalLength += buf.length
+                                if (totalLength > limits.maxTotalTextLength) {
+                                    throw ImportFailureException(null, null, "Превышен лимит текста книги")
+                                }
                                 strings.add(buf.toString())
                             }
                         }
@@ -422,9 +429,16 @@ object XlsxStreamingReader {
             throw e
         } catch (e: Exception) {
             unwrapImportException(e)?.let { throw it }
-            throw ImportFailureException(null, null, "Повреждён sharedStrings.xml: ${e.message ?: "ошибка XML"}", e)
+            throw ImportFailureException(null, null, "Повреждён sharedStrings.xml", e)
         }
         return strings
+    }
+
+    private fun ensureVisible(attrs: Attributes, sheetName: String, row: Int?) {
+        when (attrs.getValue("hidden")) {
+            null, "0", "false" -> Unit
+            else -> throw ImportFailureException(sheetName, row, "Скрытая строка или столбец XLSX")
+        }
     }
 
     private fun parseWorksheet(
@@ -432,15 +446,22 @@ object XlsxStreamingReader {
         xmlBytes: ByteArray,
         sharedStrings: List<String>,
         limits: ImportLimits,
-        totalCellsCounter: IntArray,
+        budget: SheetBudget,
         isCancelled: () -> Boolean,
     ): List<ParsedRow> {
         val rows = ArrayList<ParsedRow>()
         try {
-            parseXmlHardened(
-                xmlBytes,
+            parseSheetXml(
+                xmlBytes, isCancelled,
                 object : DefaultHandler() {
                     private var currentRowNum = 0
+                    private var inRow = false
+                    private var inCell = false
+                    private var hadValue = false
+
+                    private fun invalid(): Nothing =
+                        throw ImportFailureException(sheetName, currentRowNum, "Неоднозначная строка или ячейка XLSX")
+
                     private var rowCounter = 0
                     private var currentCells = LinkedHashMap<Int, CellValue>()
                     private var currentCellCol = -1
@@ -453,10 +474,16 @@ object XlsxStreamingReader {
                         if (isCancelled()) throw ImportCancelledException()
                         val name = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
                         when (name) {
+                            "col" -> ensureVisible(attrs, sheetName, null)
                             "row" -> {
                                 rowCounter += 1
-                                val rAttr = attrs.getValue("r")?.toIntOrNull()
-                                currentRowNum = rAttr ?: (currentRowNum + 1)
+                                if (inRow) invalid()
+                                inRow = true
+                                val r = attrs.getValue("r")
+                                val next = if (r == null) currentRowNum + 1 else r.toIntOrNull() ?: invalid()
+                                if (next <= currentRowNum) invalid()
+                                currentRowNum = next
+                                ensureVisible(attrs, sheetName, currentRowNum)
                                 if (rowCounter > limits.maxRowsPerSheet || currentRowNum > limits.maxRowsPerSheet) {
                                     throw ImportFailureException(
                                         sheetName,
@@ -469,20 +496,21 @@ object XlsxStreamingReader {
                             }
                             "c" -> {
                                 val ref = attrs.getValue("r")
-                                currentCellCol = if (ref != null) parseColIndex(ref) else (currentCellCol + 1)
+                                if (!inRow || inCell) invalid()
+                                inCell = true
+                                hadValue = false
+                                val col = if (ref != null) {
+                                    val letters = ref.takeWhile { it in 'a'..'z' || it in 'A'..'Z' }
+                                    if (letters.length !in 1..3 || ref.drop(letters.length).toIntOrNull() != currentRowNum) invalid()
+                                    parseColIndex(ref)
+                                } else currentCellCol + 1
+                                if (col <= currentCellCol) invalid()
+                                currentCellCol = col
                                 if (currentCellCol < 0 || currentCellCol >= limits.maxCellsPerRow) {
                                     throw ImportFailureException(
                                         sheetName,
                                         currentRowNum,
                                         "Превышен лимит столбцов в строке (${limits.maxCellsPerRow})",
-                                    )
-                                }
-                                totalCellsCounter[0] += 1
-                                if (totalCellsCounter[0] > limits.maxTotalCells) {
-                                    throw ImportFailureException(
-                                        sheetName,
-                                        currentRowNum,
-                                        "Превышен общий лимит ячеек книги (${limits.maxTotalCells})",
                                     )
                                 }
                                 currentCellType = attrs.getValue("t")
@@ -496,10 +524,13 @@ object XlsxStreamingReader {
                                 )
                             }
                             "v" -> {
+                                if (!inCell || hadValue || currentCellType == "inlineStr") invalid()
+                                hadValue = true
                                 inValue = true
                                 textBuf.setLength(0)
                             }
                             "t" -> {
+                                if (!inCell || currentCellType != "inlineStr") invalid()
                                 if (currentCellType == "inlineStr") {
                                     inInlineText = true
                                 }
@@ -526,8 +557,10 @@ object XlsxStreamingReader {
                             "v" -> inValue = false
                             "t" -> inInlineText = false
                             "c" -> {
+                                inCell = false
                                 val raw = textBuf.toString()
                                 val cellVal = decodeCell(sheetName, currentRowNum, currentCellType, raw, sharedStrings)
+                                budget.count(sheetName, currentRowNum, cellVal)
                                 if (cellVal !is CellValue.Blank) {
                                     currentCells[currentCellCol] = cellVal
                                     if (currentCells.size > limits.maxCellsPerRow) {
@@ -542,6 +575,7 @@ object XlsxStreamingReader {
                                 textBuf.setLength(0)
                             }
                             "row" -> {
+                                inRow = false
                                 if (currentCells.isNotEmpty()) {
                                     rows.add(ParsedRow(rowNumber1Based = currentRowNum, cells = currentCells))
                                 }
@@ -559,7 +593,7 @@ object XlsxStreamingReader {
             throw ImportFailureException(
                 sheetName,
                 null,
-                "Повреждён XML листа: ${e.message ?: "ошибка разбора"}",
+                "Повреждён XML листа",
                 e,
             )
         }
@@ -588,23 +622,16 @@ object XlsxStreamingReader {
         return when (type) {
             "s" -> {
                 val idx = raw.trim().toIntOrNull()
-                    ?: throw ImportFailureException(sheetName, rowNum, "Некорректный индекс sharedStrings: $raw")
+                    ?: throw ImportFailureException(sheetName, rowNum, "Некорректный индекс sharedStrings")
                 val str = sharedStrings.getOrNull(idx)
                     ?: throw ImportFailureException(sheetName, rowNum, "Индекс sharedStrings вне диапазона: $idx")
                 if (str.isEmpty()) CellValue.Blank else CellValue.Text(str)
             }
             "inlineStr", "str" -> CellValue.Text(raw)
             "b" -> CellValue.BooleanValue(raw == "1" || raw.equals("true", ignoreCase = true))
-            "e" -> throw ImportFailureException(sheetName, rowNum, "Ячейка содержит ошибку Excel: $raw")
-            null, "n" -> {
-                val d = raw.trim().toDoubleOrNull()
-                    ?: throw ImportFailureException(sheetName, rowNum, "Некорректное число в ячейке: $raw")
-                if (!d.isFinite()) {
-                    throw ImportFailureException(sheetName, rowNum, "Некорректное число в ячейке: $raw")
-                }
-                CellValue.NumberValue(plainText = raw.trim(), numericValue = d)
-            }
-            else -> throw ImportFailureException(sheetName, rowNum, "Неизвестный тип ячейки XLSX: $type")
+            "e" -> throw ImportFailureException(sheetName, rowNum, "Ячейка содержит ошибку Excel")
+            null, "n" -> excelNumber(raw.trim(), sheetName, rowNum)
+            else -> throw ImportFailureException(sheetName, rowNum, "Неизвестный тип ячейки XLSX")
         }
     }
 

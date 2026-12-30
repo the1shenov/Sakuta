@@ -107,7 +107,6 @@ class OperationEditorViewModel(
     )
     val state: StateFlow<OperationEditorState> = _state.asStateFlow()
 
-    private val saveMutex = Mutex()
     private val draftPersistMutex = Mutex()
     private var loadToken: Long = 0L
     private var activeLoadJob: Job? = null
@@ -140,6 +139,7 @@ class OperationEditorViewModel(
         initialKind: OperationKind = OperationKind.EXPENSE,
         isRestore: Boolean = false,
     ) {
+        if (_state.value.isSaving || _state.value.isClosing) return
         val today = todayProvider()
         val token = nextLoadToken()
         // Synchronously transition to LOADING so restoreIfNeeded cannot race this open call.
@@ -329,7 +329,7 @@ class OperationEditorViewModel(
      */
     fun onExplicitClose(onClosed: () -> Unit = {}) {
         val current = _state.value
-        if (current.isClosing) return
+        if (current.isClosing || current.isSaving) return
         if (current.isEditMode) {
             nextLoadToken()
             savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
@@ -462,6 +462,7 @@ class OperationEditorViewModel(
     }
 
     fun openForEdit(operationId: String) {
+        if (_state.value.isSaving || _state.value.isClosing) return
         val token = nextLoadToken()
         _state.value = OperationEditorState(
             loadPhase = EditorLoadPhase.LOADING,
@@ -586,7 +587,8 @@ class OperationEditorViewModel(
     }
 
     private fun updateField(transform: (OperationEditorState) -> OperationEditorState) {
-        if (_state.value.isClosing) return
+        val before = _state.value
+        if (before.isClosing || before.isSaving || before.savedOperationId != null) return
         _state.update { current ->
             transform(current).copy(draftSaveFailedOnClose = false)
         }
@@ -602,23 +604,22 @@ class OperationEditorViewModel(
         }
     }
 
+    // Reserve the form synchronously. A queued cancel or Back must never race a commit,
+    // recreate its deleted draft, or allow a delayed result to close another editor.
+    private fun beginWrite(current: OperationEditorState): Boolean {
+        if (!current.isReady || current.isClosing || current.isSaving ||
+            current.savedOperationId != null || current.pendingDraftConflict != null ||
+            current.conflict is EditorConflict.GenerationMismatch
+        ) return false
+        return _state.compareAndSet(current, current.copy(isSaving = true, error = null, conflict = null))
+    }
+
     fun submit() {
+        val current = _state.value
+        if (current.isEditMode && current.editingOperationId == null) return
+        if (!beginWrite(current)) return
         viewModelScope.launch {
-            saveMutex.withLock {
-                val current = _state.value
-                if (current.isSaving || current.savedOperationId != null || current.pendingDraftConflict != null) {
-                    return@withLock
-                }
-                if (current.conflict is EditorConflict.GenerationMismatch) return@withLock
-
-                _state.update { it.copy(isSaving = true, error = null, conflict = null) }
-
-                if (current.isEditMode) {
-                    submitEditLocked(current)
-                } else {
-                    submitDraftLocked(current)
-                }
-            }
+            if (current.isEditMode) submitEditLocked(current) else submitDraftLocked(current)
         }
     }
 
@@ -781,43 +782,40 @@ class OperationEditorViewModel(
     }
 
     fun cancelEditingOperation() {
+        val current = _state.value
+        val opId = current.editingOperationId ?: return
+        if (!current.isEditMode || !beginWrite(current)) return
         viewModelScope.launch {
-            saveMutex.withLock {
-                val current = _state.value
-                val opId = current.editingOperationId ?: return@withLock
-                if (!current.isEditMode || current.isSaving) return@withLock
-                _state.update { it.copy(isSaving = true, error = null, conflict = null) }
-                runCatching {
-                    repository.cancelOperation(
-                        commandId = "cancel_${opId}_v${current.capturedVersion}_${UUID.randomUUID()}",
-                        operationId = opId,
-                        expectedVersion = current.capturedVersion,
-                        expectedGeneration = current.capturedGeneration,
-                    )
-                }.onSuccess { outcome ->
-                    savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
-                    _state.update { it.copy(isSaving = false, savedOperationId = outcome.resultId) }
-                }.onFailure { e ->
-                    when (e) {
-                        is VersionConflictException -> {
-                            _state.update {
-                                it.copy(
-                                    isSaving = false,
-                                    conflict = EditorConflict.VersionConflict(e.message ?: "Конфликт версий"),
-                                )
-                            }
+            runCatching {
+                repository.cancelOperation(
+                    commandId = "cancel_${opId}_v${current.capturedVersion}_${UUID.randomUUID()}",
+                    operationId = opId,
+                    expectedVersion = current.capturedVersion,
+                    expectedGeneration = current.capturedGeneration,
+                )
+            }.onSuccess { outcome ->
+                savedStateHandle.remove<String>(KEY_EDIT_OP_ID)
+                _state.update { it.copy(isSaving = false, savedOperationId = outcome.resultId) }
+            }.onFailure { e ->
+                when (e) {
+                    is VersionConflictException -> {
+                        _state.update {
+                            it.copy(
+                                isSaving = false,
+                                conflict = EditorConflict.VersionConflict(e.message ?: "Конфликт версий"),
+                            )
                         }
-                        is GenerationMismatchException -> {
-                            _state.update {
-                                it.copy(
-                                    isSaving = false,
-                                    conflict = EditorConflict.GenerationMismatch(e.message ?: "Поколение базы изменилось"),
-                                )
-                            }
+                    }
+                    is GenerationMismatchException -> {
+                        _state.update {
+                            it.copy(
+                                isSaving = false,
+                                conflict = EditorConflict.GenerationMismatch(e.message ?: "Поколение базы изменилось"),
+                            )
                         }
-                        else -> {
-                            _state.update { it.copy(isSaving = false, error = e.message ?: "Не удалось отменить операцию") }
-                        }
+                    }
+                    else -> {
+                        _state.update { it.copy(isSaving = false, error = e.message ?: "Не удалось отменить операцию") }
                     }
                 }
             }

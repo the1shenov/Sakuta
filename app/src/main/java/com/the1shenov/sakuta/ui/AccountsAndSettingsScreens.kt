@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -78,6 +80,7 @@ fun AccountsScreen(
     onToggleHidden: (String, Boolean) -> Unit,
     onSetPrimary: (String) -> Unit,
     onArchiveOrDelete: (String) -> Unit,
+    onOpenImport: (String?) -> Unit,
 ) {
     val palette = LocalSakutaPalette.current
     val snap = state.snapshot ?: return
@@ -117,6 +120,24 @@ fun AccountsScreen(
                     Icon(SakutaIcons.Plus, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
                     Text("Добавить счёт", style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
+                }
+            }
+        }
+
+        item(key = "mbank_import") {
+            LiquidGlassSurface(
+                modifier = Modifier.fillMaxWidth().pressScaleClickable { onOpenImport(null) },
+                graphite = true,
+                cornerRadius = SakutaRadii.field,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(SakutaIcons.Download, contentDescription = null, tint = palette.primaryText)
+                    Text("Выписки MBANK", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = palette.primaryText)
+                    Icon(SakutaIcons.ChevronRight, contentDescription = null, tint = palette.secondaryText)
                 }
             }
         }
@@ -239,6 +260,7 @@ fun AccountsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = SakutaSpacing.lg, vertical = SakutaSpacing.sm),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -252,6 +274,13 @@ fun AccountsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 HorizontalDivider(color = palette.divider)
 
+                if (acc.kind == AccountKind.MBANK) {
+                    SheetActionRow("Выписки и сверки") {
+                        menuAccount = null
+                        onOpenImport(acc.id)
+                    }
+                    HorizontalDivider(color = palette.divider)
+                }
                 SheetActionRow("Переименовать") {
                     renameTarget = acc
                     renameValue = acc.name

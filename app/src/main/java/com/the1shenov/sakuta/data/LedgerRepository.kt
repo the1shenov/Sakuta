@@ -68,6 +68,8 @@ data class ImportRowSpec(
     val newOperationKind: OperationKind? = null,
     val newCategoryId: String? = null,
     val newNote: String? = null,
+    /** Opposite account for a transfer or parent operation for a refund / fee. */
+    val relatedId: String? = null,
 )
 
 data class StatementImportCommand(
@@ -789,6 +791,7 @@ class LedgerRepository(
             payloadParts.add(r.newOperationKind?.name.orEmpty())
             payloadParts.add(r.newCategoryId.orEmpty())
             payloadParts.add(r.newNote.orEmpty())
+            if (cmd.parserVersion >= 2 || r.relatedId != null) payloadParts.add(r.relatedId.orEmpty())
             payloadParts.add(r.existingAllocations.joinToString(",") { "${it.first}=${it.second}" })
         }
         val payload = canonicalPayload(*payloadParts.toTypedArray())
@@ -839,6 +842,8 @@ class LedgerRepository(
                 ),
             )
 
+            val affectedOthers = mutableMapOf<String, LocalDate>()
+            val seenIds = HashSet<String>()
             val resolvedRowEntities = ArrayList<ImportRowEntity>(cmd.rows.size)
             val allocationsToInsert = ArrayList<AllocationEntity>()
             val allocatedPerPostingInBatch = HashMap<String, Long>()
@@ -850,17 +855,22 @@ class LedgerRepository(
                 earliestAffectedDate = earliestAffectedDate?.let { minOf(it, date) } ?: date
             }
 
-            for (row in cmd.rows) {
+            // Insert parents first even when a bank exports in reverse chronological order.
+            // Row coordinates and the canonical command retain the original file order.
+            for (row in cmd.rows.sortedBy { if (it.newOperationKind == OperationKind.REFUND ||
+                it.newOperationKind == OperationKind.FEE) 1 else 0 }) {
                 var effectiveDecision = row.decision
                 var targetAllocations: List<Pair<String, Long>> = row.existingAllocations
 
                 // P0-03: Transactional bankId deduplication & conflict check within the account.
                 if (row.bankId != null && effectiveDecision != ImportRowDecision.SKIPPED && effectiveDecision != ImportRowDecision.CONFLICT) {
+                    if (!seenIds.add(row.bankId)) throw LedgerValidationException("Повтор банковского ID")
                     val priorSameIdRows = db.importDao().findRowsByAccountAndBankId(cmd.accountId, row.bankId)
                     if (priorSameIdRows.isNotEmpty()) {
                         val matchingPrior = priorSameIdRows.firstOrNull { prior ->
                             prior.signedMinor == row.signedMinor &&
                                 prior.currency == row.currency &&
+                                prior.occurredOn == row.occurredOn?.toString() &&
                                 prior.postedOn == row.postedOn?.toString()
                         }
                         if (matchingPrior == null) {
@@ -869,6 +879,10 @@ class LedgerRepository(
                             )
                         }
                         val priorAllocs = db.importDao().getAllocationsByRow(matchingPrior.id)
+                        if (priorAllocs.isNotEmpty() && effectiveDecision != ImportRowDecision.NEW &&
+                            priorAllocs.associate { it.postingId to it.signedMinor } != targetAllocations.toMap()) {
+                            throw LedgerValidationException("Изменились связи банковского ID")
+                        }
                         if (priorAllocs.isNotEmpty() && effectiveDecision == ImportRowDecision.NEW) {
                             // Deduplicate automatically: reuse existing confirmed posting(s) with 0 new operations!
                             effectiveDecision = ImportRowDecision.DUPLICATE
@@ -910,44 +924,73 @@ class LedgerRepository(
                         ?: throw LedgerValidationException("Отсутствует дата для новой операции строки ${row.rowId}")
                     val posted = row.postedOn
                         ?: throw LedgerValidationException("Отсутствует дата проведения (postedOn) для строки выписки ${row.rowId}")
-                    validateSimpleOperation(
-                        kind = opKind,
-                        signedMinor = row.signedMinor,
-                        occurredOn = occurred,
-                        postedOn = posted,
-                        account = account,
-                        categoryId = row.newCategoryId,
-                    )
-
                     val opId = row.newOperationId ?: "${cmd.batchId}_${row.rowId}_op"
                     val postId = row.newPostingId ?: "${opId}_p1"
                     val semantics = if (row.occurredOn != null) cmd.dateSemantics else DateSemantics.POSTED_FALLBACK
-
+                    val amount = row.signedMinor
+                    val related = row.relatedId
+                    var category = row.newCategoryId
+                    var original: String? = null
+                    if (minOf(occurred, posted) < account.openingOn) {
+                        throw LedgerValidationException("Операция до начала учёта")
+                    }
+                    val role = when (opKind) {
+                        OperationKind.INCOME, OperationKind.EXPENSE -> {
+                            validateSimpleOperation(opKind, amount, occurred, posted, account, category)
+                            PostingRole.MAIN
+                        }
+                        OperationKind.TRANSFER -> {
+                            if (related == null || related == account.id || category != null) {
+                                throw LedgerValidationException("Выберите другой счёт перевода")
+                            }
+                            val other = requireActiveKgsAccount(related)
+                            if (occurred < other.openingOn) throw LedgerValidationException("Счёт ещё не открыт")
+                            affectedOthers[related] = minOf(affectedOthers[related] ?: occurred, occurred)
+                            if (amount < 0) PostingRole.TRANSFER_OUT else PostingRole.TRANSFER_IN
+                        }
+                        OperationKind.REFUND, OperationKind.FEE -> {
+                            val parent = related?.let { db.operationDao().getById(it) }
+                                ?: throw LedgerValidationException("Выберите исходную операцию")
+                            val source = db.postingDao().getByOperationId(parent.id).singleOrNull {
+                                it.accountId == account.id && it.signedMinor < 0 && it.status != PostingStatus.CANCELLED.name
+                            }
+                            if (source == null || parent.cancelled || occurred < LocalDate.parse(parent.occurredOn)) {
+                                throw LedgerValidationException("Недоступна исходная операция")
+                            }
+                            original = parent.id
+                            if (opKind == OperationKind.REFUND) {
+                                if (parent.kind != OperationKind.EXPENSE.name || amount <= 0 ||
+                                    CheckedMoneyMath.addExact(sumActiveRefundsForPurchase(parent.id), amount) >
+                                        CheckedMoneyMath.negateExact(source.signedMinor)) {
+                                    throw LedgerValidationException("Проверьте сумму возврата и покупку")
+                                }
+                                category = parent.categoryId
+                                PostingRole.REFUND
+                            } else {
+                                if (parent.kind != OperationKind.TRANSFER.name || amount >= 0 || category != null) {
+                                    throw LedgerValidationException("Комиссия требует исходящего перевода")
+                                }
+                                PostingRole.FEE
+                            }
+                        }
+                    }
                     db.operationDao().insert(
-                        OperationEntity(
-                            id = opId,
-                            kind = opKind.name,
-                            occurredOn = occurred.toString(),
-                            dateSemantics = semantics.name,
-                            categoryId = row.newCategoryId,
-                            note = row.newNote ?: row.description,
-                            originalId = null,
-                            version = 1L,
-                            cancelled = false,
-                            cancelledAtEpochMs = null,
-                        ),
+                        OperationEntity(opId, opKind.name, occurred.toString(), semantics.name,
+                            category, row.newNote ?: row.description, original, 1L, false, null),
                     )
                     db.postingDao().insert(
-                        PostingEntity(
-                            id = postId,
-                            operationId = opId,
-                            accountId = cmd.accountId,
-                            signedMinor = row.signedMinor,
-                            role = PostingRole.MAIN.name,
-                            postedOn = posted.toString(),
-                            status = PostingStatus.POSTED.name,
-                        ),
+                        PostingEntity(postId, opId, account.id, amount, role.name, posted.toString(), PostingStatus.POSTED.name),
                     )
+                    if (opKind == OperationKind.TRANSFER) {
+                        val pending = requireActiveKgsAccount(checkNotNull(related)).kind == AccountKind.MBANK
+                        val opposite = if (amount < 0) PostingRole.TRANSFER_IN else PostingRole.TRANSFER_OUT
+                        db.postingDao().insert(
+                            PostingEntity("${postId}_other", opId, checkNotNull(related),
+                                CheckedMoneyMath.negateExact(amount), opposite.name,
+                                if (pending) null else occurred.toString(),
+                                if (pending) PostingStatus.PENDING.name else PostingStatus.POSTED.name),
+                        )
+                    }
                     createdOps += 1
                     trackAffectedDate(minAffectedDate(occurred, posted))
                     targetAllocations = listOf(postId to row.signedMinor)
@@ -1040,6 +1083,10 @@ class LedgerRepository(
                 )
             }
 
+            for ((id, firstDate) in affectedOthers) {
+                verifyAccountBalanceFitsLong(requireActiveKgsAccount(id))
+                invalidateAffectedReconciliations(id, firstDate, "Перевод из выписки")
+            }
             // Verify account balance doesn't overflow Long after import writes.
             verifyAccountBalanceFitsLong(account)
 
@@ -1085,7 +1132,7 @@ class LedgerRepository(
                 ),
             )
 
-            // P1-02: Serialize immutable import outcome into Receipt.resultJson!
+            if (cmd.parserVersion >= 2) com.the1shenov.sakuta.backup.ensureBackupFitsAfterImport(db)
             serializeImportReceipt(cmd.batchId, createdOps, recResult)
         }
 

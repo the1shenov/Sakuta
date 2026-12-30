@@ -7,12 +7,14 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelChildren
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.the1shenov.sakuta.data.DraftEntity
 import com.the1shenov.sakuta.data.DraftStore
 import com.the1shenov.sakuta.data.HomeSection
 import com.the1shenov.sakuta.data.ImportRowSpec
 import com.the1shenov.sakuta.data.LedgerRepository
+import com.the1shenov.sakuta.data.MbankImportService
 import com.the1shenov.sakuta.data.ProbeEntryEntity
 import com.the1shenov.sakuta.data.SakutaDatabase
 import com.the1shenov.sakuta.data.StatementImportCommand
@@ -29,6 +31,10 @@ import com.the1shenov.sakuta.domain.LedgerCalculator
 import com.the1shenov.sakuta.domain.OperationKind
 import com.the1shenov.sakuta.domain.ReconciliationStatus
 import com.the1shenov.sakuta.domain.StaleRevisionException
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecCell.Empty
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecCell.Str
+import com.the1shenov.sakuta.importing.SyntheticSpreadsheetBuilder.SpecSheet
 import com.the1shenov.sakuta.ui.BackupViewModel
 import com.the1shenov.sakuta.ui.EditorConflict
 import com.the1shenov.sakuta.ui.OperationEditorViewModel
@@ -46,6 +52,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.coroutines.ContinuationInterceptor
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -73,6 +80,31 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class S41FullBackupRestoreTest {
+
+    @Test
+    fun oversizedBackupAbortsTheWholeRoomTransaction() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val before = captureFullState(db)
+            val meta = db.datasetDao().get()
+            try {
+                db.withTransaction {
+                    LedgerRepository(db).createAccount(
+                        "open", Account("test", "Кошелёк", AccountKind.CASH, openingMinor = 0L,
+                            openingOn = LocalDate.of(2026, 1, 1)),
+                    )
+                    ensureBackupFitsAfterImport(db)
+                    ensureBackupFitsAfterImport(db, limit = 1L)
+                }
+                fail("Oversized snapshot accepted")
+            } catch (_: com.the1shenov.sakuta.data.ImportProblem) {
+                assertEquals(before, captureFullState(db))
+                assertEquals(meta, db.datasetDao().get())
+            }
+        } finally {
+            db.close()
+        }
+    }
 
     private val fastLimits = BackupLimits(kdfIterations = 100_000)
 
@@ -1028,6 +1060,116 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun t14MbankImportReplaysIdenticalXlsxAfterRestoreWithoutReceiptOrExtraBatch() = runTest {
+        val source = newInMemoryDb()
+        val target = newInMemoryDb()
+        val cache = newTempCacheDir("statement-transfer-cache-")
+        val safety = newTempCacheDir("statement-transfer-safety-")
+        val password = "synthetic-transfer".toCharArray()
+        val file = File(cache, "statement.sktb")
+        try {
+            LedgerRepository(source).createAccount("open", Account("test", "MBANK", AccountKind.MBANK,
+                openingMinor = 10_000L, openingOn = LocalDate.of(2026, 4, 1)))
+            val sheet = SpecSheet("Выписка", listOf(
+                listOf(Str("Выписка по счёту"), Str("MBANK TEST"), Str("Валюта: KGS")),
+                listOf(Str("Входящий остаток"), Str("100,00")),
+                listOf(Str("Дата"), Str("Получатель/Плательщик"), Str("Дебет"), Str("Кредит"), Str("Операция"), Str("ID")),
+                listOf(Str("02.04.2026"), Str("Тулпар"), Str("17,00"), Empty, Str("Оплата проезда"), Str("000123")),
+                listOf(Str("03.04.2026"), Str("Клиент"), Empty, Str("50,02"), Str("Пополнение"), Str("000124")),
+                listOf(Str("Исходящий остаток"), Str("133,02")),
+            ))
+            val bytes = SyntheticSpreadsheetBuilder.buildXlsx(listOf(sheet))
+            val service = MbankImportService(source)
+            val before = captureFullState(source)
+            val preview = service.preview("test") { bytes.inputStream() }
+            assertEquals(before, captureFullState(source))
+            val selected = preview.rows.mapIndexed { index, line ->
+                val kind = if (index == 0) OperationKind.EXPENSE else OperationKind.INCOME
+                index to line.options.single { it.decision == ImportRowDecision.NEW && it.kind == kind }
+            }.toMap()
+            val imported = service.confirm(preview, selected, true, true) { bytes.inputStream() }
+            assertEquals(2, imported.createdOperationsCount)
+            val expected = captureFullState(source)
+            assertEquals(1, expected.importBatches.size)
+            assertEquals(2, expected.allocations.size)
+            assertEquals(setOf("000123", "000124"), expected.importRows.map { it.bankId }.toSet())
+            val exported = FullLedgerBackupService(appContext(), source, cache, safety)
+                .exportToFile(file, password, fastLimits)
+            assertEquals(13_302L, exported.totals.activeAccountsBalanceMinor)
+
+            val restore = FullLedgerBackupService(appContext(), target, cache, safety)
+            restore.confirmRestore(restore.prepareRestorePreview(file, password, fastLimits), password, fastLimits)
+            assertEquals(expected, captureFullState(target))
+            assertEquals(0, countRows(target, "receipts"))
+            val meta = target.datasetDao().get()!!
+            val restarted = MbankImportService(target)
+            val repeat = restarted.preview("test") { bytes.inputStream() }
+            val summary = repeat.summary(emptyMap())
+            assertEquals(2, summary.duplicates)
+            assertEquals(0, summary.created)
+            assertEquals(0L, summary.deltaMinor)
+            val replay = restarted.confirm(repeat, emptyMap(), true, true) { bytes.inputStream() }
+            assertEquals(0, replay.createdOperationsCount)
+            assertEquals(meta, target.datasetDao().get())
+            assertEquals(expected, captureFullState(target))
+            assertEquals(0, countRows(target, "receipts"))
+        } finally {
+            source.close()
+            target.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun incompleteImportGraphIsRejectedEvenWithMatchingGlobalCountsAndValidEncryption() = runTest {
+        val db = newInMemoryDb()
+        val cache = newTempCacheDir("import-validation-")
+        val password = "synthetic-import-check".toCharArray()
+        val file = File(cache, "initial.sktb")
+        try {
+            populateRichLedger(db)
+            val service = FullLedgerBackupService(appContext(), db, cache)
+            service.exportToFile(file, password, fastLimits)
+            val initial = service.prepareRestorePreview(file, password, fastLimits).snapshot
+            val before = captureFullState(db)
+            val row = initial.importRows.first()
+            val reduced = initial.allocations.filterNot { it.rowId == row.id }
+            assertTrue(reduced.size < initial.allocations.size)
+            val unlinked = initial.copy(
+                allocations = reduced,
+                counts = initial.counts.copy(allocations = reduced.size),
+            )
+            val missingRow = unlinked.copy(
+                importRows = initial.importRows.drop(1),
+                counts = unlinked.counts.copy(importRows = initial.importRows.size - 1),
+            )
+            val badTotals = initial.copy(importBatches = initial.importBatches.map {
+                it.copy(computedDebitMinor = it.computedDebitMinor + 1L)
+            })
+            val badCheck = initial.copy(reconciliations = initial.reconciliations.map {
+                it.copy(accountId = "acc_cash")
+            })
+            val skippedWithLinks = initial.copy(importRows = initial.importRows.map {
+                it.copy(decision = ImportRowDecision.SKIPPED.name)
+            })
+            for (invalid in listOf(unlinked, missingRow, badTotals, badCheck, skippedWithLinks)) {
+                val plain = ByteArrayOutputStream().also { FullLedgerSnapshotCodec.encode(invalid, it) }
+                val encoded = ByteArrayOutputStream()
+                BackupContainer.encrypt(plain.toByteArray().inputStream(), plain.size().toLong(),
+                    encoded, password, limits = fastLimits)
+                assertBackupFails(BackupErrorCode.INVALID_FORMAT) {
+                    service.prepareRestorePreview(encoded.toByteArray().inputStream(), password, fastLimits)
+                }
+                assertEquals(before, captureFullState(db))
+            }
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
     fun bankIdAndAllocationsSurviveRestoreAndReimportWithoutReceiptsCreatesZeroDuplicates() = runTest {
         val srcDb = newInMemoryDb()
         val restoredDb = newInMemoryDb()
@@ -1541,6 +1683,57 @@ class S41FullBackupRestoreTest {
     }
 
     @Test
+    fun providerCloseFailureAndReadDenialDoNotReportBackupSuccessOrExposeDetails() = runBlocking {
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("saf-error-cache-")
+        val safety = newTempCacheDir("saf-error-safety-")
+        val uri = Uri.parse("content://synthetic/test.sktb")
+        val output = object : ByteArrayOutputStream() {
+            override fun close() {
+                throw IOException("private-provider-detail")
+            }
+        }
+        try {
+            LedgerRepository(db).createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = LocalDate.of(2026, 4, 1)))
+            val before = captureFullState(db)
+            val vm = BackupViewModel(
+                backupService = FullLedgerBackupService(appContext(), db, cache, safety),
+                openOutputStream = { output },
+                openInputStream = { throw SecurityException("private-provider-detail") },
+                resolveDisplayName = { throw SecurityException("private-provider-detail") },
+                deleteDocument = { throw IOException("private-provider-detail") },
+            )
+            vm.onExportPasswordChange("synthetic-close")
+            vm.onExportPasswordConfirmChange("synthetic-close")
+            vm.startExport(uri)
+            val failed = withTimeout(30_000) { vm.state.first { !it.isBusy } }
+            assertTrue(output.size() > 0)
+            assertNull(failed.statusMessage)
+            assertNull(failed.lastExportResult)
+            assertTrue(failed.errorMessage.orEmpty().contains("вручную"))
+            assertFalse(failed.errorMessage.orEmpty().contains("private-provider-detail"))
+            assertTrue(failed.exportPassword.isEmpty() && failed.exportPasswordConfirm.isEmpty())
+            vm.onRestoreFileSelected(uri)
+            vm.onRestorePasswordChange("synthetic-close")
+            vm.startRestorePreview()
+            val denied = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(denied.restorePreview)
+            assertNull(denied.statusMessage)
+            assertNotNull(denied.errorMessage)
+            assertFalse(denied.errorMessage.orEmpty().contains("private-provider-detail"))
+            assertTrue(denied.restorePassword.isEmpty())
+            assertEquals(before, captureFullState(db))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun p2SafDeleteWarningDistinguishesDeletedTrueAndFalse() {
         val cancelDeleted = BackupViewModel.formatExportCancelledMessage(deletedIncompleteFile = true)
         assertTrue(cancelDeleted.contains("удалён"))
@@ -1798,6 +1991,179 @@ class S41FullBackupRestoreTest {
             liveDb.close()
             cacheDir.deleteRecursively()
             safetyDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun safetyMetaSummaryAndCallerCancellationAreCheckedBeforeReplacingTheLedger() = runBlocking {
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("meta-check-cache-")
+        val safety = newTempCacheDir("meta-check-safety-")
+        val password = "synthetic-cancel-meta".toCharArray()
+        val file = File(cache, "source.sktb")
+        try {
+            val repo = LedgerRepository(db)
+            val day = LocalDate.of(2026, 4, 1)
+            repo.createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = day))
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            service.exportToFile(file, password, fastLimits)
+            repo.recordIncome("credit", "op", accountId = "a", amountMinor = 300L, occurredOn = day)
+            val preview = service.prepareRestorePreview(file, password, fastLimits)
+            val before = captureFullState(db)
+            val tamper = FullLedgerBackupService(appContext(), db, cache, safety,
+                beforeApplyRestoreHook = {
+                    val meta = safety.listFiles()!!.single { it.name.endsWith(".meta.json") }
+                    val changed = JSONObject(meta.readText())
+                    changed.getJSONObject("totals").put("activeOperationsCount", 0)
+                    meta.writeText(changed.toString())
+                })
+            try {
+                tamper.confirmRestore(preview, password, fastLimits)
+                fail("A modified active operation count must block restore")
+            } catch (_: SafetyBackupFailedException) {
+                assertEquals(before, captureFullState(db))
+                assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            }
+
+            // No UI cancellation flag or CAS. The Job alone cancels just before apply.
+            var reached = false
+            val job = launch {
+                val caller = coroutineContext[Job]!!
+                val cancelling = FullLedgerBackupService(appContext(), db, cache, safety,
+                    beforeRestoreDecision = {
+                        reached = true
+                        caller.cancel()
+                    })
+                cancelling.confirmRestore(preview, password, fastLimits)
+            }
+            job.join()
+            assertTrue(reached && job.isCancelled)
+            assertEquals(before, captureFullState(db))
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            assertEquals(preview.capturedGeneration, db.datasetDao().get()!!.generation)
+
+            val restored = service.confirmRestore(preview, password, fastLimits)
+            val latest = restored.safetyBackup!!.file
+            val meta = File(safety, FullLedgerBackupService.SAFETY_BACKUP_META_FILE_NAME)
+            val legacy = JSONObject(meta.readText()).apply { remove("sktbSha256") }
+            meta.writeText(legacy.toString())
+            val fallback = service.getLatestSafetyBackup()!!
+            assertFalse(fallback.metadataVerified)
+            assertEquals(latest, fallback.file)
+            assertEquals(1, service.prepareRestorePreview(latest, password, fastLimits)
+                .backupTotals.activeOperationsCount)
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun skippedRecoveryRunsWhenExportEndsAndPartialDeletionNeverShowsSuccess() = runBlocking {
+        Dispatchers.setMain(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+        val db = newInMemoryDb(direct = true)
+        val cache = newTempCacheDir("deferred-cache-")
+        val safety = newTempCacheDir("deferred-safety-")
+        val password = "synthetic-deferred".toCharArray()
+        val file = File(cache, "source.sktb")
+        try {
+            val repo = LedgerRepository(db)
+            repo.createAccount("open", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = LocalDate.of(2026, 4, 1)))
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            val failedMove = FullLedgerBackupService(appContext(), db, cache, safety,
+                fileMover = { _, _ -> throw IOException("rename") })
+            service.exportToFile(file, password, fastLimits)
+            val preview = service.prepareRestorePreview(file, password, fastLimits)
+            failedMove.confirmRestore(preview, password, fastLimits)
+            assertTrue(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            var deferred = false
+            failedMove.exportToStream(ByteArrayOutputStream(), password, fastLimits,
+                onProgress = {
+                    if (it.phase == BackupProgressPhase.READING_DATABASE) {
+                        deferred = !service.recoverPendingSafetyBackups()
+                    }
+                })
+            assertTrue(deferred)
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            val vm = BackupViewModel(service, { null }, { null }, { null })
+            val loaded = withTimeout(15_000) { vm.state.first { it.latestSafetyBackup != null } }
+            assertTrue(loaded.latestSafetyBackup!!.metadataVerified)
+            val obstacle = File(safety, FullLedgerBackupService.PENDING_SAFETY_PREFIX + "blocked")
+            assertTrue(obstacle.mkdir())
+            File(obstacle, "keep").writeText("synthetic")
+            vm.selectSafetyBackupForRestore()
+            vm.onRestorePasswordChange(String(password))
+            vm.deleteLatestSafetyBackup()
+            assertFalse(vm.state.value.canCancelActiveOperation)
+            val partial = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(partial.statusMessage)
+            assertNotNull(partial.errorMessage)
+            assertTrue(partial.latestSafetyBackup!!.file.exists())
+            assertTrue(partial.restorePassword.isEmpty())
+            assertTrue(obstacle.deleteRecursively())
+            vm.deleteLatestSafetyBackup()
+            val deleted = withTimeout(15_000) { vm.state.first { !it.isBusy } }
+            assertNull(deleted.latestSafetyBackup)
+            assertNull(deleted.errorMessage)
+            assertTrue(deleted.statusMessage.orEmpty().contains("удалена"))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun recoveryNeverPromotesAnOlderPendingPairOverTheCurrentRollback() = runTest {
+        val db = newInMemoryDb()
+        val cache = newTempCacheDir("rollback-order-cache-")
+        val safety = newTempCacheDir("rollback-order-safety-")
+        val incoming = File(cache, "incoming.sktb")
+        val password = "synthetic-generation-order".toCharArray()
+        try {
+            val service = FullLedgerBackupService(appContext(), db, cache, safety)
+            val repo = LedgerRepository(db)
+            val day = LocalDate.of(2026, 4, 1)
+            repo.createAccount("account", Account("a", "Касса", AccountKind.CASH,
+                openingMinor = 100L, openingOn = day))
+            service.exportToFile(incoming, password, limits = fastLimits)
+            repo.recordIncome(commandId = "first", operationId = "one", accountId = "a",
+                amountMinor = 200L, occurredOn = day)
+            val broken = FullLedgerBackupService(appContext(), db, cache, safety,
+                fileMover = { _, _ -> throw IOException("rename") })
+            val first = broken.confirmRestore(broken.prepareRestorePreview(incoming, password, fastLimits),
+                password, fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PENDING_PROMOTION, first.safetyBackupStatus)
+            val older = safety.listFiles()!!.associate { it.name to it.readBytes() }
+            assertEquals(2, older.size)
+
+            repo.recordIncome(commandId = "second", operationId = "two", accountId = "a",
+                amountMinor = 400L, occurredOn = day)
+            val expected = captureFullState(db)
+            val second = service.confirmRestore(service.prepareRestorePreview(incoming, password, fastLimits),
+                password, fastLimits)
+            assertEquals(SafetyBackupPromotionStatus.PROMOTED, second.safetyBackupStatus)
+            val newest = second.safetyBackup!!.file.readBytes()
+            // Crash after both renames for the second restore, before cleaning the first pair.
+            older.forEach { (name, bytes) -> File(safety, name).writeBytes(bytes) }
+            val restarted = FullLedgerBackupService(appContext(), db, cache, safety)
+            assertTrue(restarted.recoverPendingSafetyBackups())
+            val current = restarted.getLatestSafetyBackup()!!
+            assertTrue(newest.contentEquals(current.file.readBytes()))
+            assertTrue(current.metadataVerified)
+            assertEquals(500L, current.totals.activeAccountsBalanceMinor)
+            assertFalse(FullLedgerBackupService.hasPendingSafetyFiles(safety))
+            restarted.confirmRestore(restarted.prepareRestorePreview(current.file, password, fastLimits),
+                password, fastLimits)
+            assertEquals(expected, captureFullState(db))
+        } finally {
+            db.close()
+            cache.deleteRecursively()
+            safety.deleteRecursively()
         }
     }
 

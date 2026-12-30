@@ -6,6 +6,8 @@ import org.apache.poi.poifs.filesystem.POIFSFileSystem
 import org.apache.poi.ss.usermodel.CellType
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 
 /**
@@ -27,16 +29,25 @@ object XlsBiff8Reader {
         val poifs = try {
             POIFSFileSystem(ByteArrayInputStream(bytes))
         } catch (e: Exception) {
-            throw ImportFailureException(null, null, "Повреждённый контейнер XLS (OLE2): ${e.message ?: "ошибка чтения"}", e)
+            throw ImportFailureException(null, null, "Повреждённый контейнер XLS (OLE2)", e)
         }
 
         poifs.use { fs ->
-            rejectForbiddenOleEntries(fs.root)
+            try {
+                rejectForbiddenOleEntries(fs.root)
+                preflight(fs, limits, isCancelled)
+            } catch (e: ImportCancelledException) {
+                throw e
+            } catch (e: ImportFailureException) {
+                throw e
+            } catch (_: Exception) {
+                throw ImportFailureException(null, null, "Повреждена структура XLS")
+            }
 
             val workbook = try {
                 HSSFWorkbook(fs)
             } catch (e: Exception) {
-                throw ImportFailureException(null, null, "Повреждённая книга XLS (BIFF8): ${e.message ?: "ошибка разбора"}", e)
+                throw ImportFailureException(null, null, "Повреждённая книга XLS (BIFF8)", e)
             }
 
             workbook.use { wb ->
@@ -50,7 +61,7 @@ object XlsBiff8Reader {
 
                 val isDate1904 = wb.internalWorkbook.isUsing1904DateWindowing
                 val sheets = ArrayList<ParsedSheet>(wb.numberOfSheets)
-                var totalCells = 0
+                val budget = SheetBudget(limits)
 
                 for (sheetIdx in 0 until wb.numberOfSheets) {
                     if (isCancelled()) throw ImportCancelledException()
@@ -76,7 +87,6 @@ object XlsBiff8Reader {
                         for (cell in row) {
                             val colIdx = cell.columnIndex
                             cellCount += 1
-                            totalCells += 1
                             if (cellCount > limits.maxCellsPerRow || colIdx >= limits.maxCellsPerRow) {
                                 throw ImportFailureException(
                                     sheetName,
@@ -84,14 +94,6 @@ object XlsBiff8Reader {
                                     "Превышен лимит столбцов в строке (${limits.maxCellsPerRow})",
                                 )
                             }
-                            if (totalCells > limits.maxTotalCells) {
-                                throw ImportFailureException(
-                                    sheetName,
-                                    rowNum1Based,
-                                    "Превышен общий лимит ячеек книги (${limits.maxTotalCells})",
-                                )
-                            }
-
                             val value = when (cell.cellType) {
                                 CellType.BLANK -> CellValue.Blank
                                 CellType.STRING -> {
@@ -140,6 +142,7 @@ object XlsBiff8Reader {
                                     )
                                 }
                             }
+                            budget.count(sheetName, rowNum1Based, value)
                             if (value !is CellValue.Blank) {
                                 cells[colIdx] = value
                             }
@@ -161,13 +164,70 @@ object XlsBiff8Reader {
         }
     }
 
-    private fun rejectForbiddenOleEntries(dir: DirectoryEntry) {
+    /**
+     * Bound allocation before HSSF builds its in-memory model. Validate BIFF8
+     * record boundaries, workbook type, SST and packed cell counts. Never
+     * interpret formulas, macros, encrypted content or external workbooks.
+     */
+    private fun preflight(fs: POIFSFileSystem, limits: ImportLimits, cancelled: () -> Boolean) {
+        fun bad(reason: String): Nothing = throw ImportFailureException(null, null, reason)
+        if (!fs.root.hasEntry("Workbook")) bad("Не найдена книга BIFF8")
+        val bytes = fs.createDocumentInputStream("Workbook").use {
+            FormatDetector.readBounded(it, minOf(limits.maxFileBytes, limits.maxDecompressedBytes), cancelled)
+        }
+        val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        fun word(offset: Int) = data.getShort(offset).toInt() and 65535
+        var cells = 0
+        var sheets = 0
+        var records = 0
+        var pos = 0
+        while (pos < bytes.size) {
+            if (cancelled()) throw ImportCancelledException()
+            if (bytes.size - pos < 4) bad("Оборванная запись BIFF8")
+            val id = word(pos)
+            val len = word(pos + 2)
+            val start = pos + 4
+            if (len > 8224 || start + len > bytes.size) bad("Нарушен размер записи BIFF8")
+            if (pos == 0 && (id != 0x0809 || len < 4 || word(start) != 0x0600 || word(start + 2) != 5)) {
+                bad("Нужна книга XLS версии BIFF8")
+            }
+            if (++records > limits.maxTotalCells + 200_000) bad("Слишком много записей BIFF8")
+            when (id) {
+                0x0000 -> {
+                    if ((pos until bytes.size).any { bytes[it] != 0.toByte() }) bad("Повреждён конец книги")
+                    break
+                }
+                0x0085 -> {
+                    if (++sheets > limits.maxSheets || len < 6 || word(start + 4) != 0) {
+                        bad("Скрытый или неподдерживаемый лист либо превышен лимит листов")
+                    }
+                }
+                0x00FC -> if (len < 8 || data.getInt(start + 4) !in 0..limits.maxSharedStrings) {
+                    bad("Превышен лимит общих строк XLS")
+                }
+                0x01AE -> if (len != 4 || word(start + 2) != 0x0401) bad("Внешние связи XLS запрещены")
+                0x002F, 0x00D3 -> bad("Зашифрованные книги и макросы запрещены")
+                0x0006, 0x0201, 0x0203, 0x0204, 0x0205, 0x027E, 0x00FD, 0x00BE, 0x00BD -> {
+                    if (len < 6) bad("Повреждена запись ячейки XLS")
+                    val first = word(start + 2)
+                    val last = if (id == 0x00BE || id == 0x00BD) word(start + len - 2) else first
+                    if (first > last || last >= limits.maxCellsPerRow) bad("Превышен лимит столбцов XLS")
+                    cells += last - first + 1
+                    if (cells > limits.maxTotalCells) bad("Превышен лимит ячеек XLS")
+                }
+            }
+            pos = start + len
+        }
+    }
+
+    private fun rejectForbiddenOleEntries(dir: DirectoryEntry, depth: Int = 0) {
+        if (depth > 8) throw ImportFailureException(null, null, "Превышена вложенность каталога XLS")
         for (entry in dir) {
             if (entry.name.lowercase() in FORBIDDEN_OLE_ENTRIES) {
                 throw ImportFailureException(null, null, "Файлы с макросами (VBA) запрещены")
             }
             if (entry is DirectoryEntry) {
-                rejectForbiddenOleEntries(entry)
+                rejectForbiddenOleEntries(entry, depth + 1)
             }
         }
     }

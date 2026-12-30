@@ -44,6 +44,7 @@ enum class BackupMode {
 enum class BackupOperationKind {
     EXPORT,
     EXPORT_SAFETY_BACKUP,
+    DELETE_SAFETY_BACKUP,
     PREVIEW_RESTORE,
     CONFIRM_RESTORE,
 }
@@ -73,7 +74,8 @@ data class BackupUiState(
 ) {
     val isBusy: Boolean get() = activeOperation != null
     val hasSelectedRestoreSource: Boolean get() = selectedRestoreUri != null || selectedSafetyFile != null
-    val canCancelActiveOperation: Boolean get() = !isBusy || (progress?.phase?.isCancellable ?: true)
+    val canCancelActiveOperation: Boolean get() =
+        activeOperation != BackupOperationKind.DELETE_SAFETY_BACKUP && (progress?.phase?.isCancellable ?: true)
 }
 
 /**
@@ -102,6 +104,7 @@ class BackupViewModel(
     val state: StateFlow<BackupUiState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
+    private var refreshJob: Job? = null
     private val cancelRequested = AtomicBoolean(false)
 
     /**
@@ -120,7 +123,9 @@ class BackupViewModel(
         backupService.defaultBackupFileName().replace("sakuta-backup-", "sakuta-safety-backup-")
 
     fun refreshSafetyBackupInfo() {
-        viewModelScope.launch {
+        if (_state.value.isBusy) return
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val info = withContext(Dispatchers.IO) {
                 runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
             }
@@ -347,22 +352,36 @@ class BackupViewModel(
 
     fun deleteLatestSafetyBackup() {
         if (_state.value.isBusy) return
+        refreshJob?.cancel()
+        _state.update {
+            it.copy(
+                activeOperation = BackupOperationKind.DELETE_SAFETY_BACKUP,
+                statusMessage = null,
+                errorMessage = null,
+            )
+        }
         viewModelScope.launch {
             val deleted = withContext(Dispatchers.IO) {
                 runCatching { backupService.deleteLatestSafetyBackup() }.getOrDefault(false)
             }
             val latest = withContext(Dispatchers.IO) {
-                runCatching { backupService.getLatestSafetyBackup() }.getOrNull()
+                runCatching { backupService.getLatestSafetyBackup() }
             }
+            val complete = deleted && latest.isSuccess && latest.getOrNull() == null
+            val clearedSafetySelection = _state.value.selectedSafetyFile != null
+            if (clearedSafetySelection) clearPendingRestorePassword()
             _state.update {
-                val clearedSafetySelection = it.selectedSafetyFile != null && latest == null
                 it.copy(
-                    latestSafetyBackup = latest,
+                    activeOperation = null,
+                    latestSafetyBackup = latest.getOrElse { _ -> it.latestSafetyBackup },
                     selectedSafetyFile = if (clearedSafetySelection) null else it.selectedSafetyFile,
                     selectedRestoreFileName = if (clearedSafetySelection) null else it.selectedRestoreFileName,
+                    restorePassword = if (clearedSafetySelection) "" else it.restorePassword,
+                    restorePasswordVisible = !clearedSafetySelection && it.restorePasswordVisible,
                     restorePreview = if (clearedSafetySelection) null else it.restorePreview,
-                    statusMessage = if (deleted) "Страховочная копия удалена." else it.statusMessage,
-                    errorMessage = null,
+                    statusMessage = if (complete) "Страховочная копия удалена." else null,
+                    errorMessage = if (complete) null else
+                        "Не удалось подтвердить полное удаление страховочной копии. Повторите попытку.",
                 )
             }
         }
@@ -394,14 +413,11 @@ class BackupViewModel(
     fun onRestoreFileSelected(uri: Uri) {
         if (_state.value.isBusy) return
         clearPendingRestorePassword()
-        val displayName = runCatching { resolveDisplayName(uri) }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?: "Выбранный файл копии"
         _state.update {
             it.copy(
                 selectedRestoreUri = uri,
                 selectedSafetyFile = null,
-                selectedRestoreFileName = displayName,
+                selectedRestoreFileName = "Выбранный файл копии",
                 restorePassword = "",
                 restorePasswordVisible = false,
                 restoreValidationError = null,
@@ -411,6 +427,13 @@ class BackupViewModel(
                 errorMessage = null,
                 statusMessage = null,
             )
+        }
+        // A document provider can block even when only querying DISPLAY_NAME.
+        viewModelScope.launch {
+            val name = withContext(Dispatchers.IO) {
+                runCatching { resolveDisplayName(uri) }.getOrNull()
+            }?.takeIf { it.isNotBlank() } ?: return@launch
+            _state.update { if (it.selectedRestoreUri == uri) it.copy(selectedRestoreFileName = name) else it }
         }
     }
 
@@ -526,6 +549,7 @@ class BackupViewModel(
         val current = _state.value
         if (current.isBusy) return
         val preview = current.restorePreview ?: return
+        refreshJob?.cancel()
         val safetyPassword = pendingRestorePassword?.copyOf()
         if (safetyPassword == null || safetyPassword.isEmpty()) {
             _state.update {

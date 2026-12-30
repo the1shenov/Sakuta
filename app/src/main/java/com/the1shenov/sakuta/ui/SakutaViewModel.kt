@@ -13,6 +13,7 @@ import com.the1shenov.sakuta.data.UiPreferences
 import com.the1shenov.sakuta.domain.Account
 import com.the1shenov.sakuta.domain.AccountKind
 import com.the1shenov.sakuta.domain.AmountParseResult
+import com.the1shenov.sakuta.domain.BalanceSource
 import com.the1shenov.sakuta.domain.Category
 import com.the1shenov.sakuta.domain.CategoryKind
 import com.the1shenov.sakuta.domain.CheckedMoneyMath
@@ -701,10 +702,12 @@ class SakutaViewModel(
                 }
                 .toList()
 
-            val latestRec = if (filterSet != null) {
-                snap.reconciliations.firstOrNull { it.accountId in filterSet }
-            } else {
-                snap.reconciliations.firstOrNull()
+            // A manual balance check is not a bank statement. Exclude archived
+            // accounts from this card just as we do from the balance above it.
+            val latestRec = snap.reconciliations.firstOrNull {
+                it.balanceSource == BalanceSource.STATEMENT &&
+                    accountsById[it.accountId]?.archived == false &&
+                    (filterSet == null || it.accountId in filterSet)
             }
 
             return HomeUiSummary(

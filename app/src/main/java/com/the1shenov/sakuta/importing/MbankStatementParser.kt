@@ -3,8 +3,12 @@ package com.the1shenov.sakuta.importing
 import com.the1shenov.sakuta.domain.AmountParseResult
 import com.the1shenov.sakuta.domain.MoneyParser
 import java.io.InputStream
-import java.math.BigDecimal
-import kotlin.math.abs
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.format.ResolverStyle
+import java.util.Locale
 
 enum class OverlapClassification {
     MATCHED,
@@ -19,280 +23,385 @@ data class OverlapOutcome(
 )
 
 /**
- * Parses synthetic and real MBANK XLS (BIFF8) / XLSX statements strictly according to AGENTS.md §4:
- * - Detects format by file content (magic bytes), never by extension.
- * - Re-validates account identity, unambiguous columns, and KGS currency on every sheet and repeated header.
- * - Rejects unknown/non-KGS currencies (any 3-letter ISO code != KGS), mixed accounts, duplicate columns,
- *   unparsed non-empty sheets, both directions non-zero, blank amounts, formulas, macros, external links,
- *   or any row error (including the last row) with 0 partial results.
- * - Distinguishes strict footer/summary rows from transaction rows (a row with a date is NEVER skipped as footer).
- * - Checks declared turnovers (debit & credit) when present in footer rows.
- * - Preserves text bank IDs with leading zeros ("000123") and alphanumeric IDs ("PAYE-1");
- *   flags numeric or scientific-notation IDs as unreliable.
+ * Strict T03 and MBANK account report profiles. Ambiguous headers are rejected.
+ * Parsing never reads the ledger and never returns a partial statement.
  */
 object MbankStatementParser {
+    private val scientificId = Regex("^[+-]?\\d+(?:[.,]\\d+)?[eE][+-]?\\d+$")
+    private val spaces = Regex("[\\s\\u00A0\\u2009\\u202F]+")
+    private val accounts = setOf("счёт", "счет", "выписка по счёту", "выписка по счету", "account")
+    private val currencies = setOf("валюта", "currency")
+    private val opening = setOf("входящий остаток", "начальный остаток", "остаток на начало")
+    private val closing = setOf("исходящий остаток", "конечный остаток", "остаток на конец")
+    private val turnover = setOf("итого", "итого обороты", "всего обороты")
 
-    private const val SUPPORTED_CURRENCY = "KGS"
-    private val SCIENTIFIC_NUMBER_REGEX = Regex("^[+-]?\\d+(?:[.,]\\d+)?[eE][+-]?\\d+$")
-    private val ISO_CURRENCY_TOKEN_REGEX = Regex("^[A-Z]{3}$")
-    private val NON_CURRENCY_LATIN_WORDS = setOf(
-        "ID", "DOC", "NO", "NUM", "OP", "TX", "REF", "ATM", "POS", "QR", "SMS", "MBK", "SUM", "ALL",
-    )
-
-    private data class ColumnMap(
-        val dateCol: Int,
-        val counterpartyCol: Int,
-        val debitCol: Int,
-        val creditCol: Int,
-        val operationCol: Int,
-        val currencyCol: Int?,
-        val idCol: Int?,
+    private enum class Column {
+        DATE, POSTED, PARTY, DEBIT, CREDIT, OPERATION, CURRENCY, ID, DOCUMENT
+    }
+    private val headers = mapOf(
+        "дата" to Column.DATE, "дата операции" to Column.DATE,
+        "дата проведения" to Column.POSTED,
+        "получатель/плательщик" to Column.PARTY, "плательщик/получатель" to Column.PARTY,
+        "получатель" to Column.PARTY, "плательщик" to Column.PARTY, "контрагент" to Column.PARTY,
+        "дебет" to Column.DEBIT, "списание" to Column.DEBIT,
+        "кредит" to Column.CREDIT, "зачисление" to Column.CREDIT,
+        "операция" to Column.OPERATION, "назначение платежа" to Column.OPERATION, "описание" to Column.OPERATION,
+        "валюта" to Column.CURRENCY, "currency" to Column.CURRENCY,
+        "id" to Column.ID, "ид" to Column.ID, "bankid" to Column.ID, "номер документа" to Column.DOCUMENT,
     )
 
     fun parse(
         input: InputStream,
         limits: ImportLimits = ImportLimits(),
         isCancelled: () -> Boolean = { false },
-    ): MbankStatement {
-        val bytes = FormatDetector.readBounded(input, limits.maxFileBytes, isCancelled)
-        return parse(bytes, limits, isCancelled)
-    }
+    ): MbankStatement = parse(FormatDetector.readBounded(input, limits.maxFileBytes, isCancelled), limits, isCancelled)
 
     fun parse(
         bytes: ByteArray,
         limits: ImportLimits = ImportLimits(),
         isCancelled: () -> Boolean = { false },
     ): MbankStatement {
-        val format = FormatDetector.detect(bytes)
-        val workbook = when (format) {
+        if (isCancelled()) throw ImportCancelledException()
+        if (bytes.size > limits.maxFileBytes) throw ImportFailureException(null, null, "Превышен лимит размера файла")
+        val workbook = when (val format = FormatDetector.detect(bytes)) {
             SpreadsheetFormat.XLS_BIFF8 -> XlsBiff8Reader.read(bytes, limits, isCancelled)
             SpreadsheetFormat.XLSX -> XlsxStreamingReader.read(bytes, limits, isCancelled)
+            SpreadsheetFormat.HTML, SpreadsheetFormat.SPREADSHEET_ML ->
+                XmlTableReader.read(bytes, format, limits, isCancelled)
         }
         return parseWorkbook(workbook, isCancelled)
     }
 
-    fun parseWorkbook(
-        workbook: ParsedWorkbook,
-        isCancelled: () -> Boolean = { false },
-    ): MbankStatement {
-        var accountHint: String? = null
-        var openingBalanceMinor: Long? = null
-        var closingBalanceMinor: Long? = null
-        var declaredTotalDebitMinor: Long? = null
-        var declaredTotalCreditMinor: Long? = null
-        var totalDebitMinor = 0L
-        var totalCreditMinor = 0L
-        val allRows = ArrayList<MbankStatementRow>()
-        var sawAnyHeader = false
+    fun parseWorkbook(workbook: ParsedWorkbook, isCancelled: () -> Boolean = { false }): MbankStatement {
+        if (workbook.format == SpreadsheetFormat.XLS_BIFF8) {
+            val reports = workbook.sheets.filter { sheet ->
+                val first = sheet.rows.firstOrNull { row ->
+                    if (isCancelled()) throw ImportCancelledException()
+                    row.cells.values.any { !text(it).isNullOrBlank() }
+                }
+                institution.matches(normalize(text(first?.cells?.get(0)).orEmpty()))
+            }
+            if (reports.isNotEmpty()) {
+                if (workbook.sheets.size != 1) {
+                    throw ImportFailureException(null, null, "В отчёте ожидается один лист одного счёта")
+                }
+                return parseAccountReport(workbook, reports.single(), isCancelled)
+            }
+        }
+        var account: String? = null
+        var start: Long? = null
+        var end: Long? = null
+        var declaredDebit: Long? = null
+        var declaredCredit: Long? = null
+        var debits = 0L
+        var credits = 0L
+        val rows = mutableListOf<MbankStatementRow>()
 
         for (sheet in workbook.sheets) {
             if (isCancelled()) throw ImportCancelledException()
             if (sheet.rows.isEmpty()) continue
-
-            // Re-check account, currency, and columns on EVERY sheet!
-            var sheetCurrency: String? = null
-            var columns: ColumnMap? = null
-
+            var section = 0
+            var sectionRows = 0
+            var sectionAccount: String? = null
+            var kgs = false
+            var header: Map<Column, Int>? = null
             for (row in sheet.rows) {
                 if (isCancelled()) throw ImportCancelledException()
-                val textValues = row.cells.values.mapNotNull(::cellAsPlainText)
-                val joinedLower = textValues.joinToString(" ").lowercase()
-
-                // 1. Check if this row is a header row (first or repeated header).
-                val detectedHeader = tryMatchHeaderRow(row.cells, sheet.name, row.rowNumber1Based)
-                if (detectedHeader != null) {
-                    val isRepeatedHeader = columns != null
-                    columns = detectedHeader
-                    sawAnyHeader = true
-                    if (isRepeatedHeader) {
-                        // On repeated header, re-verify currency from scratch (do NOT silently carry over).
-                        sheetCurrency = null
+                val num = row.rowNumber1Based
+                fun fail(reason: String): Nothing = throw ImportFailureException(sheet.name, num, reason)
+                val cells = row.cells.filterValues { !text(it).isNullOrBlank() }
+                if (cells.isEmpty()) continue
+                val first = label(cells.getValue(cells.keys.minOrNull()!!))
+                val key = first.substringBefore(':').trim()
+                val isMeta = key in accounts || key in currencies || first == "kgs" || first == "сом"
+                val isHeader = first in headers && cells.values.any {
+                    headers[label(it)] == Column.DATE || headers[label(it)] == Column.POSTED
+                }
+                if ((isMeta || isHeader) && header != null) {
+                    if (sectionRows == 0) fail("Пустой раздел выписки")
+                    header = null
+                    sectionAccount = null
+                    kgs = false
+                }
+                if (isHeader) {
+                    val columns = mutableMapOf<Column, Int>()
+                    for ((index, value) in cells) {
+                        val col = headers[label(value)] ?: fail("Неизвестный столбец выписки")
+                        if (columns.put(col, index) != null) fail("Дублируется столбец выписки")
                     }
-                    checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)?.let { cur ->
-                        sheetCurrency = cur
+                    if (Column.POSTED !in columns && cells.values.any { label(it) == "дата операции" }) {
+                        fail("Дата операции не подтверждает проведение. Нужен столбец «Дата проведения»")
                     }
+                    if (Column.PARTY !in columns || Column.DEBIT !in columns || Column.CREDIT !in columns ||
+                        Column.OPERATION !in columns) fail("В заголовке нужны дата, контрагент, дебет, кредит и операция")
+                    if (!kgs && Column.CURRENCY !in columns) fail("Не указана валюта выписки. Нужна KGS")
+                    if (sectionAccount == null && (section != 0 || rows.isNotEmpty())) fail("Не подтверждён счёт нового раздела")
+                    if (sectionAccount != null && account == null && rows.isNotEmpty()) fail("Не указан счёт первого раздела")
+                    if (sectionAccount != account && rows.isNotEmpty()) fail("В разделах указаны разные счета")
+                    account = sectionAccount
+                    header = columns
+                    section++
+                    sectionRows = 0
                     continue
                 }
-
-                // 2. Before the table header: extract metadata (account, currency, opening balance).
-                if (columns == null) {
-                    checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)?.let { cur ->
-                        sheetCurrency = cur
-                    }
-                    val extractedAccount = extractAccountHint(row.cells)
-                    if (extractedAccount != null) {
-                        if (accountHint != null && !accountHint.equals(extractedAccount, ignoreCase = true)) {
-                            throw ImportFailureException(
-                                sheet.name,
-                                row.rowNumber1Based,
-                                "Обнаружен другой банковский счёт («$extractedAccount» вместо «$accountHint»)",
-                            )
+                if (isMeta) {
+                    val values = cells.toSortedMap().values.toList()
+                    var i = 0
+                    while (i < values.size) {
+                        val raw = text(values[i++])!!
+                        val metaKey = normalize(raw.substringBefore(':')).lowercase()
+                        if (metaKey == "kgs" || metaKey == "сом") {
+                            kgs = true
+                            continue
                         }
-                        accountHint = extractedAccount
-                    }
-                    if (isStrictSummaryRow(row, null, sheet.isDate1904, ::isOpeningBalanceLabel)) {
-                        checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)
-                        openingBalanceMinor = extractSummaryAmount(row, sheet.name)
-                    } else if (isStrictSummaryRow(row, null, sheet.isDate1904, ::isClosingBalanceLabel)) {
-                        checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)
-                        closingBalanceMinor = extractSummaryAmount(row, sheet.name)
+                        val inline = raw.substringAfter(':', "").trim()
+                        val value = if (inline.isNotEmpty()) inline else {
+                            val next = values.getOrNull(i++) as? CellValue.Text ?: fail("Нужно текстовое значение реквизита")
+                            next.value.trim()
+                        }
+                        when (metaKey) {
+                            in currencies -> {
+                                if (!isKgs(value)) fail("Валюта не указана или отличается от KGS")
+                                kgs = true
+                            }
+                            in accounts -> {
+                                if (value.isBlank() || sectionAccount != null || isKgs(value) ||
+                                    normalize(value).substringBefore(':').lowercase() in currencies) fail("Неоднозначный счёт выписки")
+                                sectionAccount = normalize(value)
+                                if (account != null && sectionAccount != account) fail("В выписке несколько разных счетов")
+                            }
+                            else -> fail("Неизвестный реквизит выписки")
+                        }
                     }
                     continue
                 }
+                val columns = header
+                fun cell(column: Column): CellValue? = columns?.get(column)?.let(cells::get)
+                if (first in opening || first in closing) {
+                    val entries = cells.toSortedMap().values.toList()
+                    if (entries.size !in 2..3 || (entries.size == 3 && !isKgs(text(entries.last())))) {
+                        fail("Неоднозначная строка остатка")
+                    }
+                    val value = amount(entries[1], allowNegative = true) ?: fail("Некорректная сумма остатка")
+                    if (first in opening) {
+                        if (start != null || rows.isNotEmpty()) fail("Неожиданный начальный остаток")
+                        start = value
+                    } else {
+                        if (end != null || rows.isEmpty()) fail("Неожиданный конечный остаток")
+                        end = value
+                    }
+                    continue
+                }
+                if (columns == null) fail("Ожидается заголовок выписки или реквизиты счёта и валюты")
+                if (first in turnover) {
+                    val unexpected = cells.keys - cells.keys.minOrNull()!! - columns.getValue(Column.DEBIT) - columns.getValue(Column.CREDIT)
+                    if (unexpected.isNotEmpty() || declaredDebit != null || declaredCredit != null || rows.isEmpty()) {
+                        fail("Неоднозначная строка итогов")
+                    }
+                    declaredDebit = amount(cell(Column.DEBIT)) ?: fail("Не указан или неверен итог списаний")
+                    declaredCredit = amount(cell(Column.CREDIT)) ?: fail("Не указан или неверен итог зачислений")
+                    continue
+                }
+                if (end != null || declaredDebit != null) fail("Обнаружена операция после итогов")
+                if (cells.keys.any { it !in columns.values }) fail("Данные за пределами заголовка")
+                if (Column.CURRENCY in columns && !isKgs(text(cell(Column.CURRENCY)))) fail("Валюта строки должна быть KGS")
 
-                // 3. After the table header: check for strict summary/footer rows ONLY when the row
-                //    does NOT have a transaction date in dateCol (prevents skipping a real/broken operation).
-                if (isStrictSummaryRow(row, columns, sheet.isDate1904, ::isClosingBalanceLabel)) {
-                    checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)
-                    closingBalanceMinor = extractSummaryAmount(row, sheet.name)
-                    continue
+                val posted = if (Column.POSTED in columns) {
+                    cell(Column.POSTED)?.let { ExcelDateConverter.fromCell(it, sheet.isDate1904) }
+                        ?: fail("Некорректная или отсутствующая дата проведения")
+                } else null
+                val date = if (Column.DATE in columns) {
+                    cell(Column.DATE)?.let { ExcelDateConverter.fromCell(it, sheet.isDate1904) }
+                        ?: fail("Некорректная или отсутствующая дата операции")
+                } else posted ?: fail("Не указана дата")
+                val debit = cell(Column.DEBIT)?.let {
+                    val n = amount(it, allowNegative = true) ?: fail("Некорректная сумма списания")
+                    if (n < 0) -n else n
+                } ?: 0L
+                val credit = cell(Column.CREDIT)?.let { amount(it) ?: fail("Некорректная сумма зачисления") } ?: 0L
+                if ((debit > 0) == (credit > 0)) fail("Нужна одна ненулевая сумма в дебете или кредите")
+                debits = checkedAdd(debits, debit, sheet.name, num)
+                credits = checkedAdd(credits, credit, sheet.name, num)
+                val idCell = cell(Column.ID)
+                val raw = text(idCell ?: cell(Column.DOCUMENT))
+                // A document reference is not necessarily unique. Retain it only as a hint.
+                val reliable = raw?.takeIf { value ->
+                    idCell is CellValue.Text && value.length in 1..128 &&
+                        value.any { it in '1'..'9' } &&
+                        value.all { it.isLetterOrDigit() || it == '-' || it == '_' } &&
+                        !scientificId.matches(value)
                 }
-                if (isStrictSummaryRow(row, columns, sheet.isDate1904, ::isOpeningBalanceLabel)) {
-                    checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)
-                    openingBalanceMinor = extractSummaryAmount(row, sheet.name)
-                    continue
-                }
-                if (isStrictSummaryRow(row, columns, sheet.isDate1904, ::isTotalsFooterLabel)) {
-                    checkCurrencyTokens(row.cells, sheet.name, row.rowNumber1Based, allowUnlabeled = true)
-                    val dCol = row.cells[columns.debitCol]
-                    val cCol = row.cells[columns.creditCol]
-                    if (dCol != null && dCol !is CellValue.Blank) {
-                        declaredTotalDebitMinor = parseOptionalAmount(dCol, sheet.name, row.rowNumber1Based, "Итого Дебет")
-                    }
-                    if (cCol != null && cCol !is CellValue.Blank) {
-                        declaredTotalCreditMinor = parseOptionalAmount(cCol, sheet.name, row.rowNumber1Based, "Итого Кредит")
-                    }
-                    continue
-                }
-
-                // 4. Transaction row: validate currency, date, single direction, amount, ID.
-                val rowCurrency = resolveRowCurrency(
-                    row = row,
-                    currencyCol = columns.currencyCol,
-                    sheetCurrency = sheetCurrency,
-                    sheetName = sheet.name,
+                rows += MbankStatementRow(
+                    sheet.name, num, date, text(cell(Column.PARTY)).orEmpty(), credit - debit,
+                    text(cell(Column.OPERATION)).orEmpty(), "KGS", reliable, raw, section, posted, Column.DATE !in columns,
                 )
-
-                val dateCell = row.cells[columns.dateCol] ?: CellValue.Blank
-                val date = ExcelDateConverter.fromCell(dateCell, sheet.isDate1904)
-                    ?: throw ImportFailureException(
-                        sheet.name,
-                        row.rowNumber1Based,
-                        "Некорректная или отсутствующая дата операции",
-                    )
-
-                val debitCell = row.cells[columns.debitCol] ?: CellValue.Blank
-                val creditCell = row.cells[columns.creditCol] ?: CellValue.Blank
-
-                val debitMinor = parseOptionalAmount(debitCell, sheet.name, row.rowNumber1Based, "Дебет")
-                val creditMinor = parseOptionalAmount(creditCell, sheet.name, row.rowNumber1Based, "Кредит")
-
-                val hasDebit = debitMinor != null && debitMinor > 0L
-                val hasCredit = creditMinor != null && creditMinor > 0L
-
-                if (hasDebit && hasCredit) {
-                    throw ImportFailureException(
-                        sheet.name,
-                        row.rowNumber1Based,
-                        "Одновременно заполнены Дебет и Кредит — допускается только одно ненулевое направление",
-                    )
-                }
-                if (!hasDebit && !hasCredit) {
-                    throw ImportFailureException(
-                        sheet.name,
-                        row.rowNumber1Based,
-                        "Отсутствует ненулевая сумма (пропуск не равен нулю)",
-                    )
-                }
-
-                val signedMinor: Long = if (hasDebit) {
-                    totalDebitMinor = checkedAdd(totalDebitMinor, debitMinor!!, sheet.name, row.rowNumber1Based)
-                    -debitMinor
-                } else {
-                    totalCreditMinor = checkedAdd(totalCreditMinor, creditMinor!!, sheet.name, row.rowNumber1Based)
-                    creditMinor!!
-                }
-
-                val counterparty = cellAsPlainText(row.cells[columns.counterpartyCol] ?: CellValue.Blank)
-                    ?.trim().orEmpty()
-                val operationText = cellAsPlainText(row.cells[columns.operationCol] ?: CellValue.Blank)
-                    ?.trim().orEmpty()
-
-                val idCell = columns.idCol?.let { row.cells[it] } ?: CellValue.Blank
-                val (reliableId, rawId) = extractBankId(idCell)
-
-                allRows.add(
-                    MbankStatementRow(
-                        sheetName = sheet.name,
-                        rowNumber1Based = row.rowNumber1Based,
-                        date = date,
-                        counterparty = counterparty,
-                        signedMinor = signedMinor,
-                        operationText = operationText,
-                        currency = rowCurrency,
-                        reliableBankId = reliableId,
-                        rawBankId = rawId,
-                    ),
-                )
+                sectionRows++
             }
-
-            if (columns == null) {
-                throw ImportFailureException(
-                    sheet.name,
-                    sheet.rows.first().rowNumber1Based,
-                    "На непустом листе не найден заголовок таблицы выписки",
-                )
-            }
-            if (sheetCurrency == null && columns.currencyCol == null) {
-                throw ImportFailureException(
-                    sheet.name,
-                    null,
-                    "Валюта выписки не указана (ожидается $SUPPORTED_CURRENCY)",
-                )
+            if (sectionRows == 0 || header == null) {
+                throw ImportFailureException(sheet.name, sheet.rows.last().rowNumber1Based, "В разделе нет операций")
             }
         }
+        if (rows.isEmpty()) throw ImportFailureException(null, null, "В выписке нет операций")
+        val balanceMatches = if (start != null && end != null) {
+            checkedSub(checkedAdd(start, credits, null, null), debits, null, null) == end
+        } else null
+        val valid = when {
+            balanceMatches == false -> false
+            declaredDebit != null && declaredDebit != debits -> false
+            declaredCredit != null && declaredCredit != credits -> false
+            balanceMatches == true || declaredDebit != null || declaredCredit != null -> true
+            else -> null
+        }
+        return MbankStatement(workbook.format, account, "KGS", start, end, debits, credits, valid,
+            rows, workbook.decompressedBytes, declaredDebit, declaredCredit)
+    }
 
-        if (!sawAnyHeader) {
-            throw ImportFailureException(
-                null,
-                null,
-                "Не найден заголовок таблицы выписки (Дата, Получатель/Плательщик, Дебет, Кредит, Операция)",
+    private val institution = Regex("""ОАО ["«]Мбанк["»]""", RegexOption.IGNORE_CASE)
+    private val periodText = Regex(
+        """Выписка из лицевого сч[её]та за период с (\d{2}\.\d{2}\.\d{4}) по (\d{2}\.\d{2}\.\d{4})""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val reportDate = DateTimeFormatter.ofPattern("dd.MM.uuuu", Locale.ROOT)
+        .withResolverStyle(ResolverStyle.STRICT)
+    private val reportTimestamp = DateTimeFormatter.ofPattern("dd.MM.uuuu HH:mm", Locale.ROOT)
+        .withResolverStyle(ResolverStyle.STRICT)
+
+    // The institution line selects the stricter grammar. No other row can be ignored
+    // except a blank or an empty cell in a merged range.
+    private fun parseAccountReport(workbook: ParsedWorkbook, sheet: ParsedSheet, cancelled: () -> Boolean): MbankStatement {
+        val lines = sheet.rows.filter { row ->
+            if (cancelled()) throw ImportCancelledException()
+            row.cells.values.any { !text(it).isNullOrBlank() }
+        }
+        var index = 0
+        var rowNumber = lines.first().rowNumber1Based
+        fun fail(reason: String): Nothing = throw ImportFailureException("Отчёт MBANK", rowNumber, reason)
+        fun take(vararg positions: Int): Map<Int, String> {
+            if (cancelled()) throw ImportCancelledException()
+            val line = lines.getOrNull(index++) ?: fail("Отсутствует обязательная строка отчёта")
+            rowNumber = line.rowNumber1Based
+            val values = line.cells.filterValues { !text(it).isNullOrBlank() }
+            if (values.keys != positions.toSet()) fail("Неожиданное расположение полей отчёта")
+            return values.mapValues { (_, cell) ->
+                val raw = (cell as? CellValue.Text)?.value ?: fail("Поле отчёта должно быть текстовым")
+                normalize(raw)
+            }
+        }
+        fun field(key: String): String {
+            val raw = take(0).getValue(0)
+            if (raw.substringBefore(':').trim().lowercase().replace('ё', 'е') != key) {
+                fail("Нарушена последовательность реквизитов отчёта")
+            }
+            return raw.substringAfter(':', "").trim().ifEmpty { fail("Не заполнен реквизит отчёта") }
+        }
+        fun date(raw: String): LocalDate = try {
+            LocalDate.parse(raw, reportDate)
+        } catch (_: DateTimeParseException) {
+            fail("Ожидается календарная дата ДД.ММ.ГГГГ")
+        }
+        fun money(raw: String, signed: Boolean = false): Long =
+            amount(CellValue.Text(raw), allowNegative = signed) ?: fail("Некорректная сумма отчёта")
+        fun total(key: String, signed: Boolean = false): Long {
+            val line = take(0, 2)
+            if (line.getValue(0).removeSuffix(":").trim().lowercase() != key) fail("Ожидается итог «$key»")
+            return money(line.getValue(2), signed)
+        }
+
+        if (!institution.matches(take(0).getValue(0))) fail("Не подтверждён банк")
+        val period = periodText.matchEntire(take(0).getValue(0)) ?: fail("Не указан период выписки")
+        val start = date(period.groupValues[1])
+        val end = date(period.groupValues[2])
+        if (end < start) fail("Конец периода раньше его начала")
+        val account = field("лицевой счет")
+        if (!account.all { it in '0'..'9' }) fail("Неоднозначный лицевой счёт")
+        if (!field("валюта").equals("KGS", ignoreCase = true)) fail("Допускается только валюта KGS")
+        field("фио/наименование клиента") // Validate presence only. Do not retain identity.
+        val asOf = date(field("состояние счета на"))
+        val current = money(field("текущий остаток средств"), signed = true)
+        val columns = take(0, 1, 2, 3, 4)
+        val expected = listOf("дата", "получатель/плательщик", "дебет", "кредит", "операция")
+        if (expected.indices.any { columns.getValue(it).lowercase() != expected[it] }) {
+            fail("Неоднозначный заголовок таблицы операций")
+        }
+        val rows = mutableListOf<MbankStatementRow>()
+        var creditTotal = 0L
+        var debitTotal = 0L
+        while (index < lines.size) {
+            val first = lines[index].cells[0]
+            if (first != null && label(first).trim() == "средства на начало периода") break
+            val line = take(0, 1, 2, 3, 4)
+            val stamp = try {
+                LocalDateTime.parse(line.getValue(0), reportTimestamp)
+            } catch (_: DateTimeParseException) {
+                fail("Ожидаются дата и время ДД.ММ.ГГГГ ЧЧ:ММ")
+            }
+            val day = stamp.toLocalDate()
+            if (day !in start..end) fail("Дата операции за пределами выписки")
+            val debit = money(line.getValue(2))
+            val credit = money(line.getValue(3))
+            if ((debit > 0) == (credit > 0)) fail("Нужна одна ненулевая сумма в дебете или кредите")
+            creditTotal = checkedAdd(creditTotal, credit, "Отчёт MBANK", rowNumber)
+            debitTotal = checkedAdd(debitTotal, debit, "Отчёт MBANK", rowNumber)
+            rows += MbankStatementRow(
+                sheet.name, rowNumber, day, line.getValue(1), credit - debit, line.getValue(4),
+                "KGS", null, null, time = stamp.toLocalTime(),
             )
         }
-
-        val balanceMatches: Boolean? = if (openingBalanceMinor != null && closingBalanceMinor != null) {
-            val withCredits = checkedAdd(openingBalanceMinor, totalCreditMinor, null, null)
-            val expectedClosing = checkedSub(withCredits, totalDebitMinor, null, null)
-            expectedClosing == closingBalanceMinor
-        } else {
-            null
+        if (rows.isEmpty()) fail("В отчёте нет операций")
+        val initial = total("средства на начало периода", signed = true)
+        val declaredCredit = total("зачисления за период")
+        if (creditTotal != declaredCredit) fail("Сумма зачислений не совпадает с оборотом по кредиту")
+        val declaredDebit = total("списания за период")
+        if (debitTotal != declaredDebit) fail("Сумма списаний не совпадает с оборотом по дебету")
+        val closing = total("средства на конец периода", signed = true)
+        val calculated = checkedSub(checkedAdd(initial, creditTotal, "Отчёт MBANK", rowNumber), debitTotal, "Отчёт MBANK", rowNumber)
+        val discrepancy = checkedSub(calculated, closing, "Отчёт MBANK", rowNumber)
+        val generated = date(field("дата"))
+        if (index < lines.size) {
+            rowNumber = lines[index].rowNumber1Based
+            fail("Неожиданные данные после даты формирования")
         }
-        val debitMatches = declaredTotalDebitMinor == null || declaredTotalDebitMinor == totalDebitMinor
-        val creditMatches = declaredTotalCreditMinor == null || declaredTotalCreditMinor == totalCreditMinor
-        val arithmeticValid: Boolean? = when {
-            balanceMatches == null && declaredTotalDebitMinor == null && declaredTotalCreditMinor == null -> null
-            else -> (balanceMatches ?: true) && debitMatches && creditMatches
-        }
-
         return MbankStatement(
-            format = workbook.format,
-            accountHint = accountHint,
-            currency = SUPPORTED_CURRENCY,
-            openingBalanceMinor = openingBalanceMinor,
-            closingBalanceMinor = closingBalanceMinor,
-            totalDebitMinor = totalDebitMinor,
-            totalCreditMinor = totalCreditMinor,
-            arithmeticValid = arithmeticValid,
-            rows = allRows,
-            decompressedBytes = workbook.decompressedBytes,
+            workbook.format, account, "KGS", initial, closing, debitTotal, creditTotal, discrepancy == 0L,
+            rows, workbook.decompressedBytes, declaredDebit, declaredCredit,
+            periodStart = start, periodEnd = end, asOfDate = asOf, generatedOn = generated,
+            currentBalanceMinor = current, calculatedClosingMinor = calculated, discrepancyMinor = discrepancy,
         )
+    }
+
+    private fun normalize(s: String) = s.trim().replace(spaces, " ")
+    private fun label(cell: CellValue) = normalize(text(cell).orEmpty()).lowercase().removeSuffix(":")
+    private fun isKgs(s: String?) = s.equals("KGS", true) || s.equals("сом", true)
+
+    private fun text(cell: CellValue?): String? = when (cell) {
+        null, CellValue.Blank -> null
+        is CellValue.Text -> cell.value.trim()
+        is CellValue.NumberValue -> cell.plainText
+        is CellValue.BooleanValue -> cell.value.toString()
+    }
+
+    private fun amount(cell: CellValue?, allowNegative: Boolean = false): Long? {
+        val raw = when (cell) {
+            is CellValue.Text -> cell.value.trim()
+            is CellValue.NumberValue -> {
+                val n = cell.plainText.toBigDecimalOrNull()?.stripTrailingZeros() ?: return null
+                if (n.scale() !in -20..2 || n.precision() > 15) return null
+                n.toPlainString()
+            }
+            else -> return null
+        }
+        val negative = raw.startsWith('-') || raw.startsWith('−')
+        if (negative && !allowNegative) return null
+        val unsigned = if (negative || raw.startsWith('+')) raw.substring(1).trimStart() else raw
+        val result = MoneyParser.parseTyiyn(unsigned, allowZero = true) as? AmountParseResult.Valid ?: return null
+        return if (negative) -result.minorUnits else result.minorUnits
     }
 
     /**
      * Classifies incoming rows against confirmed rows on a specific [accountKey]:
      * - Same account + same reliableBankId + same date/amount/currency -> MATCHED (0 new postings).
      * - Same account + same reliableBankId + DIFFERENT date/amount/currency -> CONFLICT (must show user).
-     * - Without reliableBankId: exact confirmed fingerprint on same account -> MATCHED; otherwise NEW.
+     * - Without reliableBankId: a candidate must be resolved by the owner.
      */
     fun classifyOverlap(
         existingAccountKey: String,
@@ -335,7 +444,7 @@ object MbankStatementParser {
                             OverlapOutcome(
                                 row = row,
                                 classification = OverlapClassification.CONFLICT,
-                                reason = "Конфликт по ID «$id»: дата, сумма или валюта отличаются от подтверждённой записи",
+                                reason = "Конфликт по ID: дата, сумма или валюта отличаются от подтверждённой записи",
                             ),
                         )
                     }
@@ -345,7 +454,7 @@ object MbankStatementParser {
                 val remaining = existingNoIdCounts[fp] ?: 0
                 if (remaining > 0) {
                     existingNoIdCounts[fp] = remaining - 1
-                    outcomes.add(OverlapOutcome(row, OverlapClassification.MATCHED))
+                    outcomes.add(OverlapOutcome(row, OverlapClassification.CONFLICT, "Требуется подтверждение совпадения"))
                 } else {
                     outcomes.add(OverlapOutcome(row, OverlapClassification.NEW))
                 }
@@ -360,313 +469,11 @@ object MbankStatementParser {
         accountKey: String = "default",
     ): List<MbankStatementRow> =
         classifyOverlap(accountKey, existingConfirmedRows, accountKey, incomingRows)
-            .filter { it.classification == OverlapClassification.NEW }
+            .filter { it.classification == OverlapClassification.NEW || it.row.reliableBankId == null }
             .map { it.row }
 
     private fun fingerprintKey(accountKey: String, row: MbankStatementRow): String =
         "$accountKey|${row.date}|${row.signedMinor}|${row.currency}|${row.counterparty}|${row.operationText}"
-
-    private fun tryMatchHeaderRow(cells: Map<Int, CellValue>, sheetName: String, rowNum: Int): ColumnMap? {
-        var dateCol = -1
-        var counterpartyCol = -1
-        var debitCol = -1
-        var creditCol = -1
-        var operationCol = -1
-        var currencyCol: Int? = null
-        var idCol: Int? = null
-
-        var duplicateError: String? = null
-
-        for ((colIdx, cell) in cells) {
-            val label = cellAsPlainText(cell)?.trim()?.lowercase() ?: continue
-            when {
-                label == "дата" || label.startsWith("дата ") -> {
-                    if (dateCol >= 0) duplicateError = "Дублируется столбец «Дата»" else dateCol = colIdx
-                }
-                label.contains("получател") || label.contains("плательщик") || label.contains("контрагент") -> {
-                    if (counterpartyCol >= 0) duplicateError = "Дублируется столбец «Получатель/Плательщик»"
-                    else counterpartyCol = colIdx
-                }
-                label == "дебет" || label.startsWith("дебет") || label.contains("списан") -> {
-                    if (debitCol >= 0) duplicateError = "Дублируется столбец «Дебет»" else debitCol = colIdx
-                }
-                label == "кредит" || label.startsWith("кредит") || label.contains("зачислен") -> {
-                    if (creditCol >= 0) duplicateError = "Дублируется столбец «Кредит»" else creditCol = colIdx
-                }
-                label == "операция" || label.contains("описание") || label.contains("назначение") -> {
-                    if (operationCol >= 0) duplicateError = "Дублируется столбец «Операция»" else operationCol = colIdx
-                }
-                label == "валюта" || label == "currency" -> {
-                    if (currencyCol != null) duplicateError = "Дублируется столбец «Валюта»" else currencyCol = colIdx
-                }
-                label == "id" || label == "ид" || label.contains("номер документа") || label.contains("bankid") -> {
-                    if (idCol != null) duplicateError = "Дублируется столбец «ID»" else idCol = colIdx
-                }
-            }
-        }
-
-        val matchedRequired = dateCol >= 0 && counterpartyCol >= 0 && debitCol >= 0 && creditCol >= 0 && operationCol >= 0
-        if (!matchedRequired) return null
-        if (duplicateError != null) {
-            throw ImportFailureException(sheetName, rowNum, duplicateError)
-        }
-        return ColumnMap(
-            dateCol = dateCol,
-            counterpartyCol = counterpartyCol,
-            debitCol = debitCol,
-            creditCol = creditCol,
-            operationCol = operationCol,
-            currencyCol = currencyCol,
-            idCol = idCol,
-        )
-    }
-
-    private fun extractAccountHint(cells: Map<Int, CellValue>): String? {
-        val entries = cells.entries.sortedBy { it.key }
-        for ((idx, entry) in entries.withIndex()) {
-            val text = cellAsPlainText(entry.value)?.trim() ?: continue
-            val lower = text.lowercase()
-            if (lower.contains("счёт") || lower.contains("счет") || lower.contains("account")) {
-                val nextText = entries.getOrNull(idx + 1)?.value?.let(::cellAsPlainText)?.trim()
-                if (!nextText.isNullOrEmpty() && !nextText.lowercase().contains("валют")) {
-                    return nextText
-                }
-                val afterColon = text.substringAfter(':', "").trim()
-                if (afterColon.isNotEmpty()) return afterColon
-            }
-        }
-        return null
-    }
-
-    /**
-     * Checks cells for currency declarations. Rejects ANY 3-letter uppercase ISO currency code
-     * (e.g. USD, EUR, RUB, CHF, TRY) other than KGS when it appears in a currency context or
-     * as a standalone currency token.
-     */
-    private fun checkCurrencyTokens(
-        cells: Map<Int, CellValue>,
-        sheetName: String,
-        rowNum: Int,
-        allowUnlabeled: Boolean,
-    ): String? {
-        var sawKgs = false
-        val entries = cells.entries.sortedBy { it.key }
-        for ((idx, entry) in entries.withIndex()) {
-            val raw = cellAsPlainText(entry.value)?.trim() ?: continue
-            val lower = raw.lowercase()
-            val isCurrencyLabelCell = lower.contains("валют") || lower.contains("currency")
-            val tokens = raw.split(Regex("[^A-Za-zА-Яа-яЁё0-9]+")).filter { it.isNotEmpty() }
-
-            if (isCurrencyLabelCell) {
-                // Inspect tokens in this cell AND the next cell (e.g. ["Валюта:", "CHF"]).
-                val candidateTokens = ArrayList<String>(tokens)
-                entries.getOrNull(idx + 1)?.value?.let(::cellAsPlainText)?.trim()?.let { next ->
-                    candidateTokens.addAll(next.split(Regex("[^A-Za-zА-Яа-яЁё0-9]+")).filter { it.isNotEmpty() })
-                }
-                for (tok in candidateTokens) {
-                    val up = tok.uppercase()
-                    if (up == SUPPORTED_CURRENCY || up == "СОМ") {
-                        sawKgs = true
-                    } else if (ISO_CURRENCY_TOKEN_REGEX.matches(tok) && up !in NON_CURRENCY_LATIN_WORDS) {
-                        throw ImportFailureException(
-                            sheetName,
-                            rowNum,
-                            "Обнаружена неподдерживаемая валюта «$up» (допускается только $SUPPORTED_CURRENCY)",
-                        )
-                    }
-                }
-            } else if (allowUnlabeled) {
-                for (tok in tokens) {
-                    if (tok == SUPPORTED_CURRENCY) {
-                        sawKgs = true
-                    } else if (ISO_CURRENCY_TOKEN_REGEX.matches(tok) && tok !in NON_CURRENCY_LATIN_WORDS) {
-                        throw ImportFailureException(
-                            sheetName,
-                            rowNum,
-                            "Обнаружена неподдерживаемая валюта «$tok» (допускается только $SUPPORTED_CURRENCY)",
-                        )
-                    }
-                }
-            }
-        }
-        return if (sawKgs) SUPPORTED_CURRENCY else null
-    }
-
-    private fun resolveRowCurrency(
-        row: ParsedRow,
-        currencyCol: Int?,
-        sheetCurrency: String?,
-        sheetName: String,
-    ): String {
-        if (currencyCol != null) {
-            val cellText = cellAsPlainText(row.cells[currencyCol] ?: CellValue.Blank)?.trim()?.uppercase()
-            if (cellText.isNullOrEmpty()) {
-                return sheetCurrency ?: throw ImportFailureException(
-                    sheetName,
-                    row.rowNumber1Based,
-                    "Не указана валюта строки (ожидается $SUPPORTED_CURRENCY)",
-                )
-            }
-            if (cellText != SUPPORTED_CURRENCY && cellText != "СОМ") {
-                throw ImportFailureException(
-                    sheetName,
-                    row.rowNumber1Based,
-                    "Неподдерживаемая валюта «$cellText» (допускается только $SUPPORTED_CURRENCY)",
-                )
-            }
-            return SUPPORTED_CURRENCY
-        }
-        return sheetCurrency ?: throw ImportFailureException(
-            sheetName,
-            row.rowNumber1Based,
-            "Неизвестная валюта выписки (ожидается $SUPPORTED_CURRENCY)",
-        )
-    }
-
-    /**
-     * Strict summary/footer check: a row is NEVER treated as a summary/footer if it has a valid
-     * transaction date in [columns.dateCol]. Moreover, the summary label must appear in the first
-     * non-empty cell of the row (not buried in a transaction description/operation column).
-     */
-    private fun isStrictSummaryRow(
-        row: ParsedRow,
-        columns: ColumnMap?,
-        isDate1904: Boolean,
-        labelMatcher: (String) -> Boolean,
-    ): Boolean {
-        if (columns != null) {
-            val dateCell = row.cells[columns.dateCol]
-            if (dateCell != null && dateCell !is CellValue.Blank) {
-                // If dateCol is populated with a valid date, this is a transaction row, NEVER a footer.
-                if (ExcelDateConverter.fromCell(dateCell, isDate1904) != null) {
-                    return false
-                }
-            }
-        }
-        val firstCell = row.cells.entries.minByOrNull { it.key }?.value ?: return false
-        val firstText = cellAsPlainText(firstCell)?.trim()?.lowercase() ?: return false
-        return labelMatcher(firstText)
-    }
-
-    private fun isOpeningBalanceLabel(lower: String): Boolean =
-        lower.startsWith("входящий остаток") ||
-            lower.startsWith("начальный остаток") ||
-            lower.startsWith("остаток на начало")
-
-    private fun isClosingBalanceLabel(lower: String): Boolean =
-        lower.startsWith("исходящий остаток") ||
-            lower.startsWith("конечный остаток") ||
-            lower.startsWith("остаток на конец")
-
-    private fun isTotalsFooterLabel(lower: String): Boolean =
-        lower.startsWith("итого") || lower.startsWith("всего обороты")
-
-    private fun extractSummaryAmount(row: ParsedRow, sheetName: String): Long {
-        for (cell in row.cells.values) {
-            when (cell) {
-                is CellValue.NumberValue -> {
-                    return parseNumericCellToTyiyn(cell, sheetName, row.rowNumber1Based, allowZero = true)
-                }
-                is CellValue.Text -> {
-                    val trimmed = cell.value.trim()
-                    if (trimmed.isNotEmpty() && trimmed[0].isDigit()) {
-                        val parsed = MoneyParser.parseTyiyn(trimmed, allowZero = true)
-                        if (parsed is AmountParseResult.Valid) return parsed.minorUnits
-                    }
-                }
-                else -> Unit
-            }
-        }
-        throw ImportFailureException(sheetName, row.rowNumber1Based, "Не удалось прочитать сумму остатка")
-    }
-
-    private fun parseOptionalAmount(
-        cell: CellValue,
-        sheetName: String,
-        rowNum: Int,
-        columnLabel: String,
-    ): Long? = when (cell) {
-        CellValue.Blank -> null
-        is CellValue.NumberValue -> parseNumericCellToTyiyn(cell, sheetName, rowNum, allowZero = true)
-        is CellValue.Text -> {
-            val trimmed = cell.value.trim()
-            if (trimmed.isEmpty()) {
-                null
-            } else {
-                when (val res = MoneyParser.parseTyiyn(trimmed, allowZero = true)) {
-                    is AmountParseResult.Valid -> res.minorUnits
-                    is AmountParseResult.Invalid -> throw ImportFailureException(
-                        sheetName,
-                        rowNum,
-                        "Некорректная сумма в столбце «$columnLabel»: «$trimmed» (${res.reason})",
-                    )
-                }
-            }
-        }
-        is CellValue.BooleanValue -> throw ImportFailureException(
-            sheetName,
-            rowNum,
-            "Логическое значение в столбце суммы «$columnLabel»",
-        )
-    }
-
-    private fun parseNumericCellToTyiyn(
-        cell: CellValue.NumberValue,
-        sheetName: String,
-        rowNum: Int,
-        allowZero: Boolean,
-    ): Long {
-        if (!cell.numericValue.isFinite() || abs(cell.numericValue) > 1e17) {
-            throw ImportFailureException(sheetName, rowNum, "Числовая сумма вне допустимого диапазона")
-        }
-        val bd = try {
-            BigDecimal(cell.plainText).stripTrailingZeros()
-        } catch (e: Exception) {
-            throw ImportFailureException(sheetName, rowNum, "Некорректное число: ${cell.plainText}", e)
-        }
-        if (abs(bd.scale()) > 20) {
-            throw ImportFailureException(sheetName, rowNum, "Недопустимый масштаб числовой суммы")
-        }
-        val normalized = bd.toPlainString()
-        if (normalized.startsWith("-")) {
-            throw ImportFailureException(sheetName, rowNum, "Отрицательная сумма в ячейке направления: $normalized")
-        }
-        return when (val res = MoneyParser.parseTyiyn(normalized, allowZero = allowZero)) {
-            is AmountParseResult.Valid -> res.minorUnits
-            is AmountParseResult.Invalid -> throw ImportFailureException(
-                sheetName,
-                rowNum,
-                "Некорректная числовая сумма «$normalized» (${res.reason})",
-            )
-        }
-    }
-
-    private fun extractBankId(cell: CellValue): Pair<String?, String?> = when (cell) {
-        CellValue.Blank -> null to null
-        is CellValue.Text -> {
-            val trimmed = cell.value.trim()
-            if (trimmed.isEmpty()) {
-                null to null
-            } else if (SCIENTIFIC_NUMBER_REGEX.matches(trimmed)) {
-                // Full-string scientific notation (e.g. "1.23E+15") indicates truncated numeric ID.
-                null to trimmed
-            } else {
-                trimmed to trimmed
-            }
-        }
-        is CellValue.NumberValue -> {
-            // Numeric cell loses leading zeros / precision — mark as unreliable.
-            null to cell.plainText
-        }
-        is CellValue.BooleanValue -> null to null
-    }
-
-    private fun cellAsPlainText(cell: CellValue): String? = when (cell) {
-        CellValue.Blank -> null
-        is CellValue.Text -> cell.value
-        is CellValue.NumberValue -> cell.plainText
-        is CellValue.BooleanValue -> cell.value.toString()
-    }
 
     private fun checkedAdd(a: Long, b: Long, sheetName: String?, rowNum: Int?): Long =
         try {

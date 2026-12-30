@@ -180,8 +180,9 @@ fun OperationEditorScreen(
         else -> emptyList()
     }
 
+    val writePending = state.isSaving || state.isClosing || state.savedOperationId != null
     val applyKeypadKey: (String) -> Unit = { key ->
-        if (!amountMasked && state.pendingDraftConflict == null) {
+        if (!writePending && !amountMasked && state.pendingDraftConflict == null) {
             val current = AmountInputValue(
                 text = amountFieldValue.text,
                 selectionStart = amountFieldValue.selection.start,
@@ -200,7 +201,7 @@ fun OperationEditorScreen(
 
     // Explicit user-initiated paste only — never reads clipboard in background (TD-05).
     val applyExplicitPaste: () -> Unit = {
-        if (!amountMasked && state.pendingDraftConflict == null) {
+        if (!writePending && !amountMasked && state.pendingDraftConflict == null) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val rawClip = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
             if (!rawClip.isNullOrBlank()) {
@@ -237,7 +238,7 @@ fun OperationEditorScreen(
     val invalidFee = !state.isEditMode && state.kind == OperationKind.TRANSFER && state.feeRaw.isNotBlank() &&
         AmountInputEditor.validateForSubmit(state.feeRaw, allowZero = true) is AmountParseResult.Invalid
     val saveBlocked = !state.isReady ||
-        state.isSaving || state.savedOperationId != null || invalidFee || state.accountId == null ||
+        writePending || invalidFee || state.accountId == null ||
         state.pendingDraftConflict != null ||
         noAccountsAvailable ||
         insufficientAccountsForTransfer ||
@@ -426,8 +427,10 @@ fun OperationEditorScreen(
                             kind = state.kind,
                             masked = amountMasked,
                             onChange = { incoming ->
-                                amountFieldValue = incoming
-                                if (incoming.text != state.amountRaw) onAmountChange(incoming.text)
+                                if (!writePending) {
+                                    amountFieldValue = incoming
+                                    if (incoming.text != state.amountRaw) onAmountChange(incoming.text)
+                                }
                             },
                             onPaste = applyExplicitPaste,
                         )
@@ -555,7 +558,7 @@ fun OperationEditorScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                         EditorActions(
                             refund = state.kind == OperationKind.EXPENSE,
-                            enabled = !state.isSaving && state.conflict !is EditorConflict.GenerationMismatch,
+                            enabled = !writePending && state.conflict !is EditorConflict.GenerationMismatch,
                             onRefund = { showRefundDialog = true },
                             onCancel = onCancelOperation,
                         )
