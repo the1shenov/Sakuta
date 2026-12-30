@@ -83,10 +83,16 @@ internal fun ImportScreen(
         if (detail == null) onBack() else detail = null
     }
     BackHandler(enabled = index != null, onBack = back)
+    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360 ||
+        androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
     val title = when (state.step) {
-        ImportStep.SELECT -> "Выписки MBANK"
+        ImportStep.SELECT -> if (compact) "Выписки" else "Выписки MBANK"
         ImportStep.READING -> "Чтение файла"
-        ImportStep.PREVIEW -> if (index == null) "Предпросмотр" else "Сопоставление"
+        ImportStep.PREVIEW -> when {
+            compact -> if (index == null) "Выписка" else "Связи"
+            index == null -> "Предпросмотр"
+            else -> "Сопоставление"
+        }
         ImportStep.REVIEW -> "Проверка"
         ImportStep.SAVING -> "Импорт"
         ImportStep.DONE -> "Результат"

@@ -11,7 +11,6 @@ import com.the1shenov.sakuta.data.ImportProblem
 import com.the1shenov.sakuta.data.ImportSummary
 import com.the1shenov.sakuta.data.MbankImportService
 import com.the1shenov.sakuta.data.StatementImportOutcome
-import com.the1shenov.sakuta.importing.ImportCancelledException
 import com.the1shenov.sakuta.importing.ImportFailureException
 import java.io.IOException
 import java.io.InputStream
@@ -168,7 +167,7 @@ internal class ImportViewModel(
     private fun problem(error: Exception): String = when (error) {
         is ImportProblem -> error.message ?: "Проверьте выписку."
         is ImportFailureException -> error.message ?: "Не удалось прочитать выписку."
-        is CancellationException, is ImportCancelledException -> "Импорт отменён."
+        is CancellationException -> "Импорт отменён."
         is SecurityException, is IOException -> "Файл недоступен. Выберите его заново в локальной папке."
         is ArithmeticException -> "Сумма выходит за допустимые пределы."
         else -> "Не удалось завершить импорт. Проверьте историю операций и выберите файл заново."

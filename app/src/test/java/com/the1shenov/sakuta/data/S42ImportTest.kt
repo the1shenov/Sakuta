@@ -136,6 +136,16 @@ class S42ImportTest {
         assertEquals(2, repo.readLedgerSnapshot().operations.count { it.kind == OperationKind.REFUND })
     }
 
+    @Test fun refundBeforePurchaseInFileKeepsSourceCoordinates() = runBlocking {
+        val bytes = file(8, -20)
+        val p = analyze(bytes)
+        val refund = p.rows.first().options.single { it.kind == OperationKind.REFUND }
+        val result = applyFile(p, bytes, mapOf(0 to refund))
+        assertEquals(2, result.createdOperationsCount)
+        assertEquals(listOf(4, 5), db.importDao().getAllRows().map { it.rowNumber })
+        assertEquals(0, applyFile(analyze(bytes), bytes).createdOperationsCount)
+    }
+
     @Test fun transferAndSeparateFeeCreateOppositePostingAndLinkedExpense() = runBlocking {
         val bytes = file(-40, -1, label = "Комиссия")
         val p = analyze(bytes)

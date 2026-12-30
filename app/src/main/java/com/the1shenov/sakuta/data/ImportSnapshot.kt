@@ -60,7 +60,7 @@ internal class ImportSnapshot(
         val lines = ArrayList<PreviewLine>()
         var budget = 100_000
         val debits = s.rows.indices.filter { s.rows[it].signedMinor < 0 }
-        for ((index, row) in s.rows.withIndex()) {
+        for (row in s.rows) {
             currentCoroutineContext().ensureActive()
             val line = when {
                 row.date < account.openingOn || (row.postedOn ?: row.date) < account.openingOn ->
@@ -71,12 +71,11 @@ internal class ImportSnapshot(
                     match(row, listOfNotNull(byLocation[Triple(row.sheetName, row.section, row.rowNumber1Based)]))
                 row.reliableBankId != null && row.reliableBankId in byId ->
                     match(row, byId.getValue(row.reliableBankId))
-                else -> options(row, s.rows, debits,  counts.getValue(row.date to row.signedMinor) > 1)
+                else -> options(row, s.rows, debits, counts.getValue(row.date to row.signedMinor) > 1)
             }
             budget -= line.options.size
             if (budget < 0) throw ImportProblem("Слишком много вариантов связей. Выберите более короткий период")
             lines.add(line)
-
         }
         return ImportPreview(
             account, s, lines, s.rows.any { it.postedOn == null }, start, end,
@@ -113,7 +112,7 @@ internal class ImportSnapshot(
     private fun options(
         row: MbankStatementRow,
         rows: List<MbankStatementRow>,
-        earlier: List<Int>,
+        debits: List<Int>,
         repeated: Boolean,
     ): PreviewLine {
         val amount = row.signedMinor
@@ -173,8 +172,8 @@ internal class ImportSnapshot(
             }
         }
         val sources = when {
-            amount > 0 -> earlier.asReversed()
-            otherAccounts.isNotEmpty() && row.operationText.contains("комис", ignoreCase = true) -> earlier.asReversed()
+            amount > 0 -> debits.asReversed()
+            otherAccounts.isNotEmpty() && row.operationText.contains("комис", ignoreCase = true) -> debits.asReversed()
             else -> emptyList()
         }
         for (i in sources) {

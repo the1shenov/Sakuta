@@ -67,7 +67,7 @@ class ImportFailureException(
     }
 }
 
-class ImportCancelledException : RuntimeException("Импорт отменён пользователем")
+class ImportCancelledException : java.util.concurrent.CancellationException("Импорт отменён пользователем")
 
 data class MbankStatementRow(
     val sheetName: String,
