@@ -18,9 +18,21 @@ class ReportParserTest {
 
     // Modify only synthetic workbooks in memory. Every test uses the BIFF8 reader.
     private fun modified(edit: HSSFSheet.() -> Unit): ByteArray =
-        HSSFWorkbook(sample().inputStream()).use { book ->
-            book.setSheetName(0, "synthetic-private-label")
-            book.getSheetAt(0).edit()
+        HSSFWorkbook().use { book ->
+            // Rebuild the BIFF stream from the synthetic sheet's text cells.
+            // Rewriting its original OLE container can invalidate the workbook BOF.
+            val sheet = book.createSheet("synthetic-private-label")
+            HSSFWorkbook(sample().inputStream()).use { source ->
+                for (row in source.getSheetAt(0)) {
+                    val target = sheet.createRow(row.rowNum)
+                    for (cell in row) {
+                        if (cell.cellType == org.apache.poi.ss.usermodel.CellType.STRING) {
+                            target.createCell(cell.columnIndex).setCellValue(cell.stringCellValue)
+                        }
+                    }
+                }
+            }
+            sheet.edit()
             ByteArrayOutputStream().use { out ->
                 book.write(out)
                 out.toByteArray()
@@ -32,6 +44,8 @@ class ReportParserTest {
         val error = assertThrows(ImportFailureException::class.java) {
             MbankStatementParser.parse(bytes)
         }
+        assertEquals("Отчёт MBANK", error.sheetName)
+        assertTrue(error.rowNumber1Based != null)
         assertFalse(error.message.orEmpty().contains("synthetic-private-label"))
         assertFalse(error.message.orEmpty().contains("PRIVATE"))
     }
