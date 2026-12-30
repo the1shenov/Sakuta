@@ -175,6 +175,9 @@ internal fun ImportScreen(
                             detail = null
                         }
                     } else {
+                        if (preview.statement.calculatedClosingMinor != null) {
+                            item { StatementBalance(preview, masked, state.datesConfirmed) }
+                        }
                         item { Totals(preview, state.summary, masked) }
                         if (state.step == ImportStep.REVIEW) {
                             item {
@@ -307,7 +310,8 @@ private fun LazyListScope.options(
 private fun LineDescription(line: PreviewLine, masked: Boolean) {
     val row = line.row
     val location = if (masked) "Строка ${row.rowNumber1Based}" else "${row.sheetName} · строка ${row.rowNumber1Based}"
-    Hint("$location · ${formatShortDate(row.date)}")
+    val time = row.time?.let { " $it" }.orEmpty()
+    Hint("$location · ${formatShortDate(row.date)}$time")
     MoneyLine(if (row.signedMinor < 0) "Списание" else "Зачисление", row.signedMinor, masked, signed = true)
     if (masked) return
     row.postedOn?.let { Hint("Проведение · ${formatShortDate(it)}") }
@@ -317,12 +321,45 @@ private fun LineDescription(line: PreviewLine, masked: Boolean) {
 }
 
 @Composable
+private fun StatementBalance(preview: ImportPreview, masked: Boolean, datesConfirmed: Boolean) {
+    val statement = preview.statement
+    StatementCard {
+        Heading(if (statement.arithmeticValid == false) "Импорт заблокирован" else "Остаток на конец периода")
+        Hint("${formatShortDate(preview.periodStart)} — ${formatShortDate(preview.periodEnd)}")
+        Column(
+            modifier = Modifier.testTag("statementClosing"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            MoneyLine("По расчёту", statement.calculatedClosingMinor, masked)
+            MoneyLine("По банку", statement.closingBalanceMinor, masked)
+        }
+        HorizontalDivider(color = LocalSakutaPalette.current.border)
+        MoneyLine("Разница", statement.discrepancyMinor, masked, signed = true)
+        if (!masked) {
+            val creditsMatch = statement.declaredCreditMinor == statement.totalCreditMinor
+            val debitsMatch = statement.declaredDebitMinor == statement.totalDebitMinor
+            if (creditsMatch && debitsMatch) {
+                Hint("Зачисления и списания совпадают с итогами банка.")
+            }
+            if (statement.discrepancyMinor != null && statement.discrepancyMinor != 0L) {
+                Hint("Разница — расчёт минус остаток банка. Проверьте выписку. Журнал не изменён.")
+            }
+        }
+        if (preview.needsDateConfirmation && !datesConfirmed) {
+            Hint("В выписке есть только «Дата». Даты проведения не подтверждены.")
+        }
+    }
+}
+
+@Composable
 private fun Totals(preview: ImportPreview, summary: ImportSummary?, masked: Boolean) {
     val statement = preview.statement
     StatementCard {
         Hint("${statement.format.title} · ${statement.currency}")
         Heading(preview.account.name)
-        Hint("${formatShortDate(preview.periodStart)} — ${formatShortDate(preview.periodEnd)}")
+        if (statement.calculatedClosingMinor == null) {
+            Hint("${formatShortDate(preview.periodStart)} — ${formatShortDate(preview.periodEnd)}")
+        }
         HorizontalDivider(color = LocalSakutaPalette.current.border)
         MoneyLine("Начало по банку", statement.openingBalanceMinor, masked)
         MoneyLine("Начало по записям", preview.expectedOpeningMinor, masked)
@@ -331,16 +368,25 @@ private fun Totals(preview: ImportPreview, summary: ImportSummary?, masked: Bool
         ) Hint("Остатки на начало различаются.")
         MoneyLine("Зачисления", statement.totalCreditMinor, masked)
         MoneyLine("Списания", statement.totalDebitMinor, masked)
-        MoneyLine("Конец по банку", statement.closingBalanceMinor, masked)
-        Hint(
-            when (statement.arithmeticValid) {
-                true -> if (statement.openingBalanceMinor != null && statement.closingBalanceMinor != null) {
-                    "Обороты совпадают с изменением остатка."
-                } else "Итоги оборотов совпадают. Недостаточно данных для проверки остатков."
-                false -> "Обороты и остатки расходятся."
-                null -> "Для проверки оборотов не хватает данных."
-            },
-        )
+        if (statement.calculatedClosingMinor == null) {
+            MoneyLine("Конец по банку", statement.closingBalanceMinor, masked)
+            Hint(
+                when (statement.arithmeticValid) {
+                    true -> if (statement.openingBalanceMinor != null && statement.closingBalanceMinor != null) {
+                        "Обороты совпадают с изменением остатка."
+                    } else "Итоги оборотов совпадают. Недостаточно данных для проверки остатков."
+                    false -> "Обороты и остатки расходятся."
+                    null -> "Для проверки оборотов не хватает данных."
+                },
+            )
+        }
+        statement.currentBalanceMinor?.let { current ->
+            val asOf = statement.asOfDate?.let { " на ${formatShortDate(it)}" }.orEmpty()
+            MoneyLine("Текущий остаток$asOf", current, masked)
+            if (!masked && current != statement.closingBalanceMinor) {
+                Hint("Эта сумма отличается от конечной. Для сверки взят остаток на конец периода.")
+            }
+        }
         HorizontalDivider(color = LocalSakutaPalette.current.border)
         if (summary != null) {
             Heading("Новые · ${summary.created}    Связи · ${summary.linked}")

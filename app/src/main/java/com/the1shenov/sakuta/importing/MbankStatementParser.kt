@@ -3,6 +3,12 @@ package com.the1shenov.sakuta.importing
 import com.the1shenov.sakuta.domain.AmountParseResult
 import com.the1shenov.sakuta.domain.MoneyParser
 import java.io.InputStream
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.format.ResolverStyle
+import java.util.Locale
 
 enum class OverlapClassification {
     MATCHED,
@@ -17,7 +23,7 @@ data class OverlapOutcome(
 )
 
 /**
- * Strict T03 tabular profile. Real exports with ambiguous headers are rejected.
+ * Strict T03 and MBANK account report profiles. Ambiguous headers are rejected.
  * Parsing never reads the ledger and never returns a partial statement.
  */
 object MbankStatementParser {
@@ -67,6 +73,21 @@ object MbankStatementParser {
     }
 
     fun parseWorkbook(workbook: ParsedWorkbook, isCancelled: () -> Boolean = { false }): MbankStatement {
+        if (workbook.format == SpreadsheetFormat.XLS_BIFF8) {
+            val reports = workbook.sheets.filter { sheet ->
+                val first = sheet.rows.firstOrNull { row ->
+                    if (isCancelled()) throw ImportCancelledException()
+                    row.cells.values.any { !text(it).isNullOrBlank() }
+                }
+                institution.matches(normalize(text(first?.cells?.get(0)).orEmpty()))
+            }
+            if (reports.isNotEmpty()) {
+                if (workbook.sheets.size != 1) {
+                    throw ImportFailureException(null, null, "В отчёте ожидается один лист одного счёта")
+                }
+                return parseAccountReport(workbook, reports.single(), isCancelled)
+            }
+        }
         var account: String? = null
         var start: Long? = null
         var end: Long? = null
@@ -233,6 +254,119 @@ object MbankStatementParser {
         }
         return MbankStatement(workbook.format, account, "KGS", start, end, debits, credits, valid,
             rows, workbook.decompressedBytes, declaredDebit, declaredCredit)
+    }
+
+    private val institution = Regex("""ОАО ["«]Мбанк["»]""", RegexOption.IGNORE_CASE)
+    private val periodText = Regex(
+        """Выписка из лицевого сч[её]та за период с (\d{2}\.\d{2}\.\d{4}) по (\d{2}\.\d{2}\.\d{4})""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val reportDate = DateTimeFormatter.ofPattern("dd.MM.uuuu", Locale.ROOT)
+        .withResolverStyle(ResolverStyle.STRICT)
+    private val reportTimestamp = DateTimeFormatter.ofPattern("dd.MM.uuuu HH:mm", Locale.ROOT)
+        .withResolverStyle(ResolverStyle.STRICT)
+
+    // The institution line selects the stricter grammar. No other row can be ignored
+    // except a blank or an empty cell in a merged range.
+    private fun parseAccountReport(workbook: ParsedWorkbook, sheet: ParsedSheet, cancelled: () -> Boolean): MbankStatement {
+        val lines = sheet.rows.filter { row ->
+            if (cancelled()) throw ImportCancelledException()
+            row.cells.values.any { !text(it).isNullOrBlank() }
+        }
+        var index = 0
+        var rowNumber = lines.first().rowNumber1Based
+        fun fail(reason: String): Nothing = throw ImportFailureException("Отчёт MBANK", rowNumber, reason)
+        fun take(vararg positions: Int): Map<Int, String> {
+            if (cancelled()) throw ImportCancelledException()
+            val line = lines.getOrNull(index++) ?: fail("Отсутствует обязательная строка отчёта")
+            rowNumber = line.rowNumber1Based
+            val values = line.cells.filterValues { !text(it).isNullOrBlank() }
+            if (values.keys != positions.toSet()) fail("Неожиданное расположение полей отчёта")
+            return values.mapValues { (_, cell) ->
+                val raw = (cell as? CellValue.Text)?.value ?: fail("Поле отчёта должно быть текстовым")
+                normalize(raw)
+            }
+        }
+        fun field(key: String): String {
+            val raw = take(0).getValue(0)
+            if (raw.substringBefore(':').trim().lowercase().replace('ё', 'е') != key) {
+                fail("Нарушена последовательность реквизитов отчёта")
+            }
+            return raw.substringAfter(':', "").trim().ifEmpty { fail("Не заполнен реквизит отчёта") }
+        }
+        fun date(raw: String): LocalDate = try {
+            LocalDate.parse(raw, reportDate)
+        } catch (_: DateTimeParseException) {
+            fail("Ожидается календарная дата ДД.ММ.ГГГГ")
+        }
+        fun money(raw: String, signed: Boolean = false): Long =
+            amount(CellValue.Text(raw), allowNegative = signed) ?: fail("Некорректная сумма отчёта")
+        fun total(key: String, signed: Boolean = false): Long {
+            val line = take(0, 2)
+            if (line.getValue(0).removeSuffix(":").trim().lowercase() != key) fail("Ожидается итог «$key»")
+            return money(line.getValue(2), signed)
+        }
+
+        if (!institution.matches(take(0).getValue(0))) fail("Не подтверждён банк")
+        val period = periodText.matchEntire(take(0).getValue(0)) ?: fail("Не указан период выписки")
+        val start = date(period.groupValues[1])
+        val end = date(period.groupValues[2])
+        if (end < start) fail("Конец периода раньше его начала")
+        val account = field("лицевой счет")
+        if (!account.all { it in '0'..'9' }) fail("Неоднозначный лицевой счёт")
+        if (!field("валюта").equals("KGS", ignoreCase = true)) fail("Допускается только валюта KGS")
+        field("фио/наименование клиента") // Validate presence only. Do not retain identity.
+        val asOf = date(field("состояние счета на"))
+        val current = money(field("текущий остаток средств"), signed = true)
+        val columns = take(0, 1, 2, 3, 4)
+        val expected = listOf("дата", "получатель/плательщик", "дебет", "кредит", "операция")
+        if (expected.indices.any { columns.getValue(it).lowercase() != expected[it] }) {
+            fail("Неоднозначный заголовок таблицы операций")
+        }
+        val rows = mutableListOf<MbankStatementRow>()
+        var creditTotal = 0L
+        var debitTotal = 0L
+        while (index < lines.size) {
+            val first = lines[index].cells[0]
+            if (first != null && label(first).trim() == "средства на начало периода") break
+            val line = take(0, 1, 2, 3, 4)
+            val stamp = try {
+                LocalDateTime.parse(line.getValue(0), reportTimestamp)
+            } catch (_: DateTimeParseException) {
+                fail("Ожидаются дата и время ДД.ММ.ГГГГ ЧЧ:ММ")
+            }
+            val day = stamp.toLocalDate()
+            if (day !in start..end) fail("Дата операции за пределами выписки")
+            val debit = money(line.getValue(2))
+            val credit = money(line.getValue(3))
+            if ((debit > 0) == (credit > 0)) fail("Нужна одна ненулевая сумма в дебете или кредите")
+            creditTotal = checkedAdd(creditTotal, credit, "Отчёт MBANK", rowNumber)
+            debitTotal = checkedAdd(debitTotal, debit, "Отчёт MBANK", rowNumber)
+            rows += MbankStatementRow(
+                sheet.name, rowNumber, day, line.getValue(1), credit - debit, line.getValue(4),
+                "KGS", null, null, time = stamp.toLocalTime(),
+            )
+        }
+        if (rows.isEmpty()) fail("В отчёте нет операций")
+        val initial = total("средства на начало периода", signed = true)
+        val declaredCredit = total("зачисления за период")
+        if (creditTotal != declaredCredit) fail("Сумма зачислений не совпадает с оборотом по кредиту")
+        val declaredDebit = total("списания за период")
+        if (debitTotal != declaredDebit) fail("Сумма списаний не совпадает с оборотом по дебету")
+        val closing = total("средства на конец периода", signed = true)
+        val calculated = checkedSub(checkedAdd(initial, creditTotal, "Отчёт MBANK", rowNumber), debitTotal, "Отчёт MBANK", rowNumber)
+        val discrepancy = checkedSub(calculated, closing, "Отчёт MBANK", rowNumber)
+        val generated = date(field("дата"))
+        if (index < lines.size) {
+            rowNumber = lines[index].rowNumber1Based
+            fail("Неожиданные данные после даты формирования")
+        }
+        return MbankStatement(
+            workbook.format, account, "KGS", initial, closing, debitTotal, creditTotal, discrepancy == 0L,
+            rows, workbook.decompressedBytes, declaredDebit, declaredCredit,
+            periodStart = start, periodEnd = end, asOfDate = asOf, generatedOn = generated,
+            currentBalanceMinor = current, calculatedClosingMinor = calculated, discrepancyMinor = discrepancy,
+        )
     }
 
     private fun normalize(s: String) = s.trim().replace(spaces, " ")

@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -58,6 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -163,6 +165,78 @@ class S42UiTest {
         File(directory, "mbank-$name.png").outputStream().use {
             check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
         }
+    }
+
+    @Test
+    fun balancedReportAt412() = reportPreview(mismatch = false, narrow = false)
+
+    @Test
+    fun mismatchReportAt412() = reportPreview(mismatch = true, narrow = false)
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h640dp-xxhdpi")
+    fun balancedReportAt320() = reportPreview(mismatch = false, narrow = true)
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w320dp-h640dp-xxhdpi")
+    fun mismatchReportAt320() = reportPreview(mismatch = true, narrow = true)
+
+    private fun reportPreview(mismatch: Boolean, narrow: Boolean) {
+        val db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), SakutaDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val fixture = if (mismatch) "02_mismatch.xls" else "01_balanced.xls"
+        val preview = try {
+            runBlocking {
+                val account = bank.copy(openingOn = LocalDate.of(2025, 2, 1))
+                LedgerRepository(db).createAccount("create", account)
+                MbankImportService(db).preview(account.id) {
+                    checkNotNull(S42UiTest::class.java.getResourceAsStream("/mbank/$fixture"))
+                }
+            }
+        } finally {
+            db.close()
+        }
+        assertEquals(33, preview.rows.size)
+        assertTrue(preview.needsDateConfirmation)
+        val choices = preview.rows.indices.associateWith { index ->
+            val line = preview.rows[index]
+            val kind = if (line.row.signedMinor > 0) OperationKind.INCOME else OperationKind.EXPENSE
+            line.options.first { it.kind == kind }
+        }
+        val summary = preview.summary(choices)
+        assertEquals(0, summary.unresolved)
+        val current = ImportUiState(ImportStep.PREVIEW, bank.id, preview, choices, summary)
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, if (narrow) 1.3f else 1f)) {
+                SakutaTheme(if (narrow) ThemeMode.LIGHT else ThemeMode.DARK) {
+                    ImportScreen(
+                        state = current, ledger = null, hideBalances = false,
+                        onBack = {}, onSelectAccount = {}, onPickFile = {}, onChoose = { _, _ -> },
+                        onReview = {}, onAcknowledge = { _, _ -> }, onConfirm = {},
+                    )
+                }
+            }
+        }
+        val action = compose.onNodeWithText("Проверить итог")
+        if (mismatch) {
+            action.assertIsNotEnabled()
+            compose.onNodeWithText("Импорт заблокирован").assertIsDisplayed()
+            val closing = hasAnyAncestor(hasTestTag("statementClosing"))
+            compose.onNode(hasText("490,00 сом") and closing).assertIsDisplayed()
+            compose.onNode(hasText("449,97 сом") and closing).assertIsDisplayed()
+            compose.onNodeWithText("+40,03 сом").assertIsDisplayed()
+        } else {
+            action.assertIsEnabled()
+            compose.onNodeWithText("0,00 сом").assertIsDisplayed()
+        }
+        compose.onNodeWithText("Сверено").assertDoesNotExist()
+        val name = if (mismatch) "mismatch" else "balanced"
+        screenshot("report-$name-${if (narrow) 320 else 412}")
+        val list = compose.onNodeWithTag("statementList")
+        list.performScrollToNode(hasText("Даты проведения не подтверждены", substring = true))
+        compose.onNodeWithText("Даты проведения не подтверждены", substring = true).assertIsDisplayed()
+        list.performScrollToNode(hasText("Текущий остаток", substring = true))
+        compose.onNodeWithText("Текущий остаток", substring = true).assertIsDisplayed()
     }
 
     @Test

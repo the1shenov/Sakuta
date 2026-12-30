@@ -53,8 +53,8 @@ internal class ImportSnapshot(
     suspend fun build(s: MbankStatement, hint: String?): ImportPreview {
         if (s.rows.isEmpty() || s.currency != "KGS") throw ImportProblem("Нужна непустая выписка в KGS")
         if (s.rows.size > 10_000) throw ImportProblem("Разделите выписку на периоды до 10 000 операций")
-        val start = s.rows.minOf { it.postedOn ?: it.date }
-        val end = s.rows.maxOf { it.postedOn ?: it.date }
+        val start = s.periodStart ?: s.rows.minOf { it.postedOn ?: it.date }
+        val end = s.periodEnd ?: s.rows.maxOf { it.postedOn ?: it.date }
         val ids = HashSet<String>()
         val counts = s.rows.groupingBy { it.date to it.signedMinor }.eachCount()
         val lines = ArrayList<PreviewLine>()

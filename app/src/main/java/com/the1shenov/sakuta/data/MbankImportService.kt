@@ -63,6 +63,8 @@ class ImportPreview internal constructor(
         var unresolved = 0
         var errors = 0
         var problem: String? = when {
+            statement.discrepancyMinor?.let { it != 0L } == true ->
+                "Остатки расходятся. Проверьте выписку и выберите исправленный файл."
             statement.arithmeticValid == false -> "Проверьте обороты и остатки в файле"
             statement.closingBalanceMinor == null -> "Нужна выписка с конечным остатком"
             choices.keys.any { it !in rows.indices } -> "Проверьте выбор строк"
@@ -177,6 +179,8 @@ class MbankImportService(private val db: SakutaDatabase) {
         }
         if (!preview.fingerprint.startsWith("mb2:${digest(read(open))}:")) throw ImportProblem("Файл изменился. Выберите его заново")
         currentCoroutineContext().ensureActive()
+        // The report date is not evidence of posting by itself. This point is reached
+        // only after the owner explicitly verifies every ambiguous date.
         val meta = preview.meta
         val token = preview.token
         val replay = preview.replay
@@ -198,7 +202,7 @@ class MbankImportService(private val db: SakutaDatabase) {
                 rowNumber = row.rowNumber1Based, occurredOn = if (row.usedPostingDate) null else row.date,
                 postedOn = row.postedOn ?: row.date, bankId = row.reliableBankId,
                 currency = row.currency, signedMinor = row.signedMinor,
-                description = listOf(row.counterparty, row.operationText).filter { it.isNotBlank() }.joinToString(" · "),
+                description = listOfNotNull(row.time?.toString(), row.counterparty, row.operationText).filter { it.isNotBlank() }.joinToString(" · "),
                 decision = choice.decision, existingAllocations = choice.allocations,
                 newOperationId = "$token-o$i", newPostingId = "$token-p$i", newOperationKind = choice.kind,
                 relatedId = choice.sourceIndex?.let { "$token-o$it" } ?: choice.target,

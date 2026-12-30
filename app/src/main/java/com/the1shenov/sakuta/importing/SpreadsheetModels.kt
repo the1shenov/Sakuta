@@ -1,6 +1,7 @@
 package com.the1shenov.sakuta.importing
 
 import java.time.LocalDate
+import java.time.LocalTime
 
 enum class SpreadsheetFormat(val title: String) {
     XLS_BIFF8("XLS (BIFF8)"),
@@ -84,6 +85,7 @@ data class MbankStatementRow(
     val section: Int = 1,
     val postedOn: LocalDate? = null,
     val usedPostingDate: Boolean = false,
+    val time: LocalTime? = null,
 )
 
 data class MbankStatement(
@@ -99,6 +101,13 @@ data class MbankStatement(
     val decompressedBytes: Long,
     val declaredDebitMinor: Long? = null,
     val declaredCreditMinor: Long? = null,
+    val periodStart: LocalDate? = null,
+    val periodEnd: LocalDate? = null,
+    val asOfDate: LocalDate? = null,
+    val generatedOn: LocalDate? = null,
+    val currentBalanceMinor: Long? = null,
+    val calculatedClosingMinor: Long? = null,
+    val discrepancyMinor: Long? = null,
 )
 
 /** Preserve decimal text for money. Only the Excel date decoder needs a serial. */
