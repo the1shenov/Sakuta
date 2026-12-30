@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelChildren
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.the1shenov.sakuta.data.DraftEntity
 import com.the1shenov.sakuta.data.DraftStore
@@ -79,6 +80,31 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class S41FullBackupRestoreTest {
+
+    @Test
+    fun oversizedBackupAbortsTheWholeRoomTransaction() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val before = captureFullState(db)
+            val meta = db.datasetDao().get()
+            try {
+                db.withTransaction {
+                    LedgerRepository(db).createAccount(
+                        "open", Account("test", "Кошелёк", AccountKind.CASH, openingMinor = 0L,
+                            openingOn = LocalDate.of(2026, 1, 1)),
+                    )
+                    ensureBackupFitsAfterImport(db)
+                    ensureBackupFitsAfterImport(db, limit = 1L)
+                }
+                fail("Oversized snapshot accepted")
+            } catch (_: com.the1shenov.sakuta.data.ImportProblem) {
+                assertEquals(before, captureFullState(db))
+                assertEquals(meta, db.datasetDao().get())
+            }
+        } finally {
+            db.close()
+        }
+    }
 
     private val fastLimits = BackupLimits(kdfIterations = 100_000)
 

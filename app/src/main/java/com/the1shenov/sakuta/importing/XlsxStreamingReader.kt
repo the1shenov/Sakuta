@@ -272,6 +272,7 @@ object XlsxStreamingReader {
     private data class WorkbookMeta(val isDate1904: Boolean, val sheets: List<SheetRef>)
 
     private fun parseWorkbookXml(xmlBytes: ByteArray, limits: ImportLimits, isCancelled: () -> Boolean): WorkbookMeta {
+        var sawWorkbookProperties = false
         var isDate1904 = false
         val sheets = mutableListOf<SheetRef>()
         try {
@@ -282,11 +283,22 @@ object XlsxStreamingReader {
                         val name = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
                         when (name) {
                             "workbookPr" -> {
-                                val attr = attrs.getValue("date1904")
-                                isDate1904 = attr == "1" || attr.equals("true", ignoreCase = true)
+                                if (sawWorkbookProperties) {
+                                    throw ImportFailureException(null, null, "Повторяются свойства книги XLSX")
+                                }
+                                sawWorkbookProperties = true
+                                isDate1904 = when (attrs.getValue("date1904")) {
+                                    null, "0", "false" -> false
+                                    "1", "true" -> true
+                                    else -> throw ImportFailureException(null, null, "Неизвестная система дат XLSX")
+                                }
                             }
                             "sheet" -> {
                                 val sheetName = attrs.getValue("name") ?: "Лист ${sheets.size + 1}"
+                                val state = attrs.getValue("state")
+                                if (state != null && state != "visible") {
+                                    throw ImportFailureException(sheetName, null, "Скрытый лист или неизвестный режим видимости XLSX")
+                                }
                                 val rId = attrs.getValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
                                     ?: attrs.getValue("r:id")
                                 if (sheets.size >= limits.maxSheets || sheetName.isBlank() || sheetName.length > 64 ||
@@ -422,6 +434,13 @@ object XlsxStreamingReader {
         return strings
     }
 
+    private fun ensureVisible(attrs: Attributes, sheetName: String, row: Int?) {
+        when (attrs.getValue("hidden")) {
+            null, "0", "false" -> Unit
+            else -> throw ImportFailureException(sheetName, row, "Скрытая строка или столбец XLSX")
+        }
+    }
+
     private fun parseWorksheet(
         sheetName: String,
         xmlBytes: ByteArray,
@@ -455,6 +474,7 @@ object XlsxStreamingReader {
                         if (isCancelled()) throw ImportCancelledException()
                         val name = localName?.takeIf { it.isNotEmpty() } ?: qName.orEmpty()
                         when (name) {
+                            "col" -> ensureVisible(attrs, sheetName, null)
                             "row" -> {
                                 rowCounter += 1
                                 if (inRow) invalid()
@@ -463,6 +483,7 @@ object XlsxStreamingReader {
                                 val next = if (r == null) currentRowNum + 1 else r.toIntOrNull() ?: invalid()
                                 if (next <= currentRowNum) invalid()
                                 currentRowNum = next
+                                ensureVisible(attrs, sheetName, currentRowNum)
                                 if (rowCounter > limits.maxRowsPerSheet || currentRowNum > limits.maxRowsPerSheet) {
                                     throw ImportFailureException(
                                         sheetName,

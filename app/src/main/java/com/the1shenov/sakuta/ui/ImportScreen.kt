@@ -360,11 +360,11 @@ private fun Approvals(
             return@StatementCard
         }
         val suffix = preview.accountSuffix?.let { " ($it)" }.orEmpty()
-        Confirmation("Выписка$suffix относится к счёту «${preview.account.name}»", state.accountConfirmed) {
+        Confirmation("Выписка$suffix относится к счёту «${preview.account.name}». Подтверждаю период сверки с ${formatShortDate(preview.periodStart)} по ${formatShortDate(preview.periodEnd)}", state.accountConfirmed) {
             onAcknowledge(it, state.datesConfirmed)
         }
         if (preview.needsDateConfirmation) {
-            Confirmation("«Дата» в выписке означает дату проведения по счёту", state.datesConfirmed) {
+            Confirmation("Проверены все даты. «Дата» означает дату проведения по счёту", state.datesConfirmed) {
                 onAcknowledge(state.accountConfirmed, it)
             }
         }

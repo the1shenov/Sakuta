@@ -32,8 +32,9 @@ internal class ImportSnapshot(
             for (link in allocations[row.id].orEmpty()) put(link.postingId, id)
         }
     }
+    private val pending = postings.filter { it.status == PostingStatus.PENDING }.groupBy { it.signedMinor }
     private val byDateAmount = postings.groupBy {
-        (if (it.status == PostingStatus.PENDING) operations[it.operationId]?.occurredOn else it.postedOn) to it.signedMinor
+        (if (it.status == PostingStatus.PENDING) operations[it.operationId]?.occurredOn else it.postedOn ?: operations[it.operationId]?.occurredOn) to it.signedMinor
     }
     private val purchases = postings.filter { active(it) && operations[it.operationId]?.kind == OperationKind.EXPENSE }
         .sortedByDescending { operations[it.operationId]?.occurredOn }
@@ -58,7 +59,7 @@ internal class ImportSnapshot(
         val counts = s.rows.groupingBy { it.date to it.signedMinor }.eachCount()
         val lines = ArrayList<PreviewLine>()
         var budget = 100_000
-        val earlierDebits = ArrayList<Int>()
+        val debits = s.rows.indices.filter { s.rows[it].signedMinor < 0 }
         for ((index, row) in s.rows.withIndex()) {
             currentCoroutineContext().ensureActive()
             val line = when {
@@ -70,12 +71,12 @@ internal class ImportSnapshot(
                     match(row, listOfNotNull(byLocation[Triple(row.sheetName, row.section, row.rowNumber1Based)]))
                 row.reliableBankId != null && row.reliableBankId in byId ->
                     match(row, byId.getValue(row.reliableBankId))
-                else -> options(row, s.rows, earlierDebits, counts.getValue(row.date to row.signedMinor) > 1)
+                else -> options(row, s.rows, debits,  counts.getValue(row.date to row.signedMinor) > 1)
             }
             budget -= line.options.size
             if (budget < 0) throw ImportProblem("Слишком много вариантов связей. Выберите более короткий период")
             lines.add(line)
-            if (row.signedMinor < 0) earlierDebits.add(index)
+
         }
         return ImportPreview(
             account, s, lines, s.rows.any { it.postedOn == null }, start, end,
@@ -119,17 +120,19 @@ internal class ImportSnapshot(
         val date = row.postedOn ?: row.date
         val id = row.reliableBankId
         val choices = ArrayList<ImportChoice>()
-        val candidates = byDateAmount[date to amount].orEmpty() +
-            (if (date != row.date) byDateAmount[row.date to amount].orEmpty() else emptyList())
+        val candidates = (byDateAmount[date to amount].orEmpty() +
+            (if (date != row.date) byDateAmount[row.date to amount].orEmpty() else emptyList()) +
+            pending[amount].orEmpty().filter { operations.getValue(it.operationId).occurredOn <= date }).distinctBy { it.id }
+        var truncated = false
         var cancelled = false
         fun canUse(p: Posting) = (p.status == PostingStatus.PENDING || p.postedOn == date) &&
             (id == null || assigned[p.id] == null || assigned[p.id] == id)
         for (p in candidates) {
-            if (!canUse(p)) continue
             if (!active(p)) {
                 cancelled = true
                 continue
             }
+            if (!canUse(p)) continue
             choices += ImportChoice("Связать · ${title(p)}", ImportRowDecision.LINKED,
                 allocations = listOf(p.id to amount))
         }
@@ -159,7 +162,10 @@ internal class ImportSnapshot(
                 if (operations.getValue(p.operationId).occurredOn <= row.date && p.signedMinor <= -amount) {
                     choices += ImportChoice("Возврат · ${title(p)}", ImportRowDecision.NEW, OperationKind.REFUND, target = p.operationId)
                 }
-                if (choices.size > 500) throw ImportProblem("Слишком много совпадений. Уточните связи в журнале")
+                if (choices.size > 100) {
+                    truncated = true
+                    break
+                }
             }
         } else {
             for (p in transfers[row.date].orEmpty()) {
@@ -173,6 +179,7 @@ internal class ImportSnapshot(
         }
         for (i in sources) {
             val source = rows[i]
+            if (source === row) continue
             if (source.date > row.date || (amount > 0 && source.signedMinor > -amount) ||
                 (amount < 0 && source.date != row.date)) continue
             val reference = "${source.sheetName} · строка ${source.rowNumber1Based} · ${BigDecimal.valueOf(source.signedMinor, 2)} сом · ${source.operationText.take(32)}"
@@ -181,9 +188,13 @@ internal class ImportSnapshot(
             } else if (amount < 0 && otherAccounts.isNotEmpty() && source.date == row.date) {
                 choices += ImportChoice("Комиссия за перевод · $reference", ImportRowDecision.NEW, OperationKind.FEE, sourceIndex = i)
             }
-            if (choices.size > 500) throw ImportProblem("Слишком много связей. Выберите более короткий период")
+            if (choices.size > 100) {
+                    truncated = true
+                    break
+                }
         }
         val warning = when {
+            truncated -> "Показаны не все связи. Для отсутствующей операции уточните период выписки"
             cancelled -> "Есть отменённая операция. Автоматической связи нет"
             ambiguous -> "Возможное совпадение. Выберите связь или отдельную запись"
             repeated && id == null -> "Похожая строка в этом файле. Учтена отдельно"

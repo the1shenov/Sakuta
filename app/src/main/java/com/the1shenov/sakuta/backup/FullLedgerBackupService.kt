@@ -656,36 +656,7 @@ class FullLedgerBackupService(
     }
 
     private suspend fun readSnapshotInSingleTransaction(): FullLedgerSnapshot = db.withTransaction {
-        val accounts = db.accountDao().getAll()
-        val categories = db.categoryDao().getAll()
-        val operations = db.operationDao().getAll()
-        val postings = db.postingDao().getAll()
-        val batches = db.importDao().getAllBatches()
-        val rows = db.importDao().getAllRows()
-        val allocations = db.importDao().getAllAllocations()
-        val reconciliations = db.reconciliationDao().getAll()
-        val settings = db.settingsDao().get()
-
-        val counts = FullLedgerSnapshotCodec.computeCounts(
-            accounts, categories, operations, postings, batches, rows, allocations, reconciliations, settings,
-        )
-        val totals = FullLedgerSnapshotCodec.computeTotals(accounts, operations, postings)
-        FullLedgerSnapshot(
-            snapshotFormatVersion = FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION,
-            exportedAtEpochMs = clockEpochMs(),
-            currency = LedgerConstants.CURRENCY_KGS,
-            counts = counts,
-            totals = totals,
-            accounts = accounts,
-            categories = categories,
-            operations = operations,
-            postings = postings,
-            importBatches = batches,
-            importRows = rows,
-            allocations = allocations,
-            reconciliations = reconciliations,
-            settings = settings,
-        )
+        readLedgerForBackup(db, clockEpochMs())
     }
 
     private suspend fun readLiveStateForPreview(): Pair<DatasetEntity, FullLedgerSnapshot> = db.withTransaction {
@@ -695,37 +666,7 @@ class FullLedgerBackupService(
             revision = 0L,
             updatedAtEpochMs = 0L,
         )
-        val accounts = db.accountDao().getAll()
-        val categories = db.categoryDao().getAll()
-        val operations = db.operationDao().getAll()
-        val postings = db.postingDao().getAll()
-        val batches = db.importDao().getAllBatches()
-        val rows = db.importDao().getAllRows()
-        val allocations = db.importDao().getAllAllocations()
-        val reconciliations = db.reconciliationDao().getAll()
-        val settings = db.settingsDao().get()
-
-        val counts = FullLedgerSnapshotCodec.computeCounts(
-            accounts, categories, operations, postings, batches, rows, allocations, reconciliations, settings,
-        )
-        val totals = FullLedgerSnapshotCodec.computeTotals(accounts, operations, postings)
-        val snap = FullLedgerSnapshot(
-            snapshotFormatVersion = FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION,
-            exportedAtEpochMs = dataset.updatedAtEpochMs,
-            currency = LedgerConstants.CURRENCY_KGS,
-            counts = counts,
-            totals = totals,
-            accounts = accounts,
-            categories = categories,
-            operations = operations,
-            postings = postings,
-            importBatches = batches,
-            importRows = rows,
-            allocations = allocations,
-            reconciliations = reconciliations,
-            settings = settings,
-        )
-        dataset to snap
+        dataset to readLedgerForBackup(db, dataset.updatedAtEpochMs)
     }
 
     private fun serializeSnapshotToTempFile(
@@ -1809,5 +1750,64 @@ class FullLedgerBackupService(
                 true
             }
         }
+    }
+}
+
+private suspend fun readLedgerForBackup(db: SakutaDatabase, exportedAt: Long): FullLedgerSnapshot {
+    val accounts = db.accountDao().getAll()
+    val categories = db.categoryDao().getAll()
+    val operations = db.operationDao().getAll()
+    val postings = db.postingDao().getAll()
+    val batches = db.importDao().getAllBatches()
+    val rows = db.importDao().getAllRows()
+    val allocations = db.importDao().getAllAllocations()
+    val reconciliations = db.reconciliationDao().getAll()
+    val settings = db.settingsDao().get()
+
+    val counts = FullLedgerSnapshotCodec.computeCounts(
+        accounts, categories, operations, postings, batches, rows, allocations, reconciliations, settings,
+    )
+    val totals = FullLedgerSnapshotCodec.computeTotals(accounts, operations, postings)
+    return FullLedgerSnapshot(
+        snapshotFormatVersion = FullLedgerSnapshotCodec.SNAPSHOT_FORMAT_VERSION,
+        exportedAtEpochMs = exportedAt,
+        currency = LedgerConstants.CURRENCY_KGS,
+        counts = counts,
+        totals = totals,
+        accounts = accounts,
+        categories = categories,
+        operations = operations,
+        postings = postings,
+        importBatches = batches,
+        importRows = rows,
+        allocations = allocations,
+        reconciliations = reconciliations,
+        settings = settings,
+    )
+}
+
+/** Called inside the import transaction. Count exact UTF-8 payload bytes without storing a second copy. */
+internal suspend fun ensureBackupFitsAfterImport(
+    db: SakutaDatabase,
+    limit: Long = BackupLimits().maxPayloadBytes,
+) {
+    val context = coroutineContext
+    val counter = object : OutputStream() {
+        private var remaining = limit
+
+        private fun consume(length: Int) {
+            if (length > remaining) {
+                throw com.the1shenov.sakuta.data.ImportProblem(
+                    "После импорта резервная копия превысит 32 МиБ. Запись отменена.",
+                )
+            }
+            remaining -= length
+        }
+
+        override fun write(b: Int) = consume(1)
+        override fun write(b: ByteArray, off: Int, len: Int) = consume(len)
+    }
+    FullLedgerSnapshotCodec.encode(readLedgerForBackup(db, System.currentTimeMillis()), counter) {
+        context.ensureActive()
     }
 }

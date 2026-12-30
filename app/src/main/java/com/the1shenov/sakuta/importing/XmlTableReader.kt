@@ -147,5 +147,5 @@ internal object XmlTableReader {
     }
 
     private val FORBIDDEN = setOf("formula", "href", "src", "mergeacross", "mergedown",
-        "rowspan", "colspan", "hidden", "data-source", "arrayrange")
+        "rowspan", "colspan", "hidden", "style", "data-source", "arrayrange")
 }

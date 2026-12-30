@@ -44,6 +44,24 @@ class S42ParsingTest {
         assertThrows(ImportFailureException::class.java) { MbankStatementParser.parse(bytes, limits) }
 
     @Test
+    fun documentNumbersPlaceholdersAndAmbiguousDatesCannotConfirmPayments() {
+        val document = names.dropLast(1) + "Номер документа"
+        val hint = MbankStatementParser.parse(html(listOf(meta, document, debit))).rows.single()
+        assertEquals("0007", hint.rawBankId)
+        assertNull(hint.reliableBankId)
+        for (id in listOf("нет", "—", "N/A", "NULL", "0000", "1e20", "12.34")) {
+            val input = html(listOf(meta, names, debit.dropLast(1) + id))
+            assertNull(MbankStatementParser.parse(input).rows.single().reliableBankId)
+        }
+        val occurred = listOf("Дата операции") + names.drop(1)
+        assertEquals(2, fails(html(listOf(meta, occurred, debit))).rowNumber1Based)
+        val both = listOf(meta, occurred + "Дата проведения", debit + "01.02.2026")
+        assertEquals(LocalDate.of(2026, 2, 1), MbankStatementParser.parse(html(both)).rows.single().postedOn)
+        fails(String(html()).replace("<tr>", """<tr style="display:none">""").toByteArray())
+        fails(String(html()).replace("<td>17,00", """<td STYLE="visibility:hidden">17,00""").toByteArray())
+    }
+
+    @Test
     fun allFourFormatsPreserveDirectionIdsMultiplicityAndLastRow() {
         val rows = listOf(meta, names, debit, debit.dropLast(1), debit.dropLast(1), refund)
         for ((format, input) in listOf(
@@ -155,7 +173,34 @@ class S42ParsingTest {
         }
     }
 
-    private fun rewriteSheet(bytes: ByteArray, transform: (String) -> String): ByteArray {
+    @Test
+    fun rejectsAmbiguousDateSystemAndHiddenContentInXlsx() {
+        val file = SyntheticSpreadsheetBuilder.buildXlsx(workbook())
+        fun workbookWith(properties: String): ByteArray = rewriteSheet(file, "xl/workbook.xml") {
+            it.replace("<workbookPr/>", properties)
+        }
+        fails(workbookWith("""<workbookPr date1904="1"/><workbookPr date1904="0"/>"""))
+        fails(workbookWith("""<workbookPr/><workbookPr/>"""))
+        fails(workbookWith("""<workbookPr date1904="unknown"/>"""))
+        for (state in listOf("hidden", "veryHidden")) {
+            fails(rewriteSheet(file, "xl/workbook.xml") { it.replace("<sheet ", """<sheet state="$state" """) })
+        }
+        for (flag in listOf("1", "true", "unknown")) {
+            val error = fails(rewriteSheet(file) { it.replace("<row r=\"3\"", "<row hidden=\"$flag\" r=\"3\"") })
+            assertEquals(3, error.rowNumber1Based)
+        }
+        fails(rewriteSheet(file) { it.replace("<sheetData>", """<cols><col hidden="true"/></cols><sheetData>""") })
+        val visible = rewriteSheet(workbookWith("""<workbookPr date1904="false"/>""")) {
+            it.replace("<row ", """<row hidden="0" """)
+        }
+        assertEquals(2, MbankStatementParser.parse(visible).rows.size)
+    }
+
+    private fun rewriteSheet(
+        bytes: ByteArray,
+        target: String = "xl/worksheets/sheet1.xml",
+        transform: (String) -> String,
+    ): ByteArray {
         val result = ByteArrayOutputStream()
         ZipInputStream(bytes.inputStream()).use { input ->
             ZipOutputStream(result).use { out ->
@@ -163,7 +208,7 @@ class S42ParsingTest {
                     val path = input.nextEntry?.name ?: break
                     out.putNextEntry(ZipEntry(path))
                     val part = input.readBytes()
-                    out.write(if (path.endsWith("sheet1.xml")) transform(String(part)).toByteArray() else part)
+                    out.write(if (path == target) transform(String(part)).toByteArray() else part)
                     out.closeEntry()
                 }
             }

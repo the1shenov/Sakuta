@@ -139,6 +139,7 @@ jobs:
           name: sakuta-reports
           path: |
             app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/TEST-*.xml
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.sarif
           retention-days: 14

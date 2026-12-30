@@ -30,7 +30,7 @@ object MbankStatementParser {
     private val turnover = setOf("итого", "итого обороты", "всего обороты")
 
     private enum class Column {
-        DATE, POSTED, PARTY, DEBIT, CREDIT, OPERATION, CURRENCY, ID
+        DATE, POSTED, PARTY, DEBIT, CREDIT, OPERATION, CURRENCY, ID, DOCUMENT
     }
     private val headers = mapOf(
         "дата" to Column.DATE, "дата операции" to Column.DATE,
@@ -41,7 +41,7 @@ object MbankStatementParser {
         "кредит" to Column.CREDIT, "зачисление" to Column.CREDIT,
         "операция" to Column.OPERATION, "назначение платежа" to Column.OPERATION, "описание" to Column.OPERATION,
         "валюта" to Column.CURRENCY, "currency" to Column.CURRENCY,
-        "id" to Column.ID, "ид" to Column.ID, "bankid" to Column.ID, "номер документа" to Column.ID,
+        "id" to Column.ID, "ид" to Column.ID, "bankid" to Column.ID, "номер документа" to Column.DOCUMENT,
     )
 
     fun parse(
@@ -107,6 +107,9 @@ object MbankStatementParser {
                     for ((index, value) in cells) {
                         val col = headers[label(value)] ?: fail("Неизвестный столбец выписки")
                         if (columns.put(col, index) != null) fail("Дублируется столбец выписки")
+                    }
+                    if (Column.POSTED !in columns && cells.values.any { label(it) == "дата операции" }) {
+                        fail("Дата операции не подтверждает проведение. Нужен столбец «Дата проведения»")
                     }
                     if (Column.PARTY !in columns || Column.DEBIT !in columns || Column.CREDIT !in columns ||
                         Column.OPERATION !in columns) fail("В заголовке нужны дата, контрагент, дебет, кредит и операция")
@@ -199,8 +202,14 @@ object MbankStatementParser {
                 debits = checkedAdd(debits, debit, sheet.name, num)
                 credits = checkedAdd(credits, credit, sheet.name, num)
                 val idCell = cell(Column.ID)
-                val raw = text(idCell)
-                val reliable = raw?.takeIf { idCell is CellValue.Text && !scientificId.matches(it) }
+                val raw = text(idCell ?: cell(Column.DOCUMENT))
+                // A document reference is not necessarily unique. Retain it only as a hint.
+                val reliable = raw?.takeIf { value ->
+                    idCell is CellValue.Text && value.length in 1..128 &&
+                        value.any { it in '1'..'9' } &&
+                        value.all { it.isLetterOrDigit() || it == '-' || it == '_' } &&
+                        !scientificId.matches(value)
+                }
                 rows += MbankStatementRow(
                     sheet.name, num, date, text(cell(Column.PARTY)).orEmpty(), credit - debit,
                     text(cell(Column.OPERATION)).orEmpty(), "KGS", reliable, raw, section, posted, Column.DATE !in columns,

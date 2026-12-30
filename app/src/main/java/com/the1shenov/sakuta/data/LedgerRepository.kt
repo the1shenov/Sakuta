@@ -855,7 +855,10 @@ class LedgerRepository(
                 earliestAffectedDate = earliestAffectedDate?.let { minOf(it, date) } ?: date
             }
 
-            for (row in cmd.rows) {
+            // Insert parents first even when a bank exports in reverse chronological order.
+            // Row coordinates and the canonical command retain the original file order.
+            for (row in cmd.rows.sortedBy { if (it.newOperationKind == OperationKind.REFUND ||
+                it.newOperationKind == OperationKind.FEE) 1 else 0 }) {
                 var effectiveDecision = row.decision
                 var targetAllocations: List<Pair<String, Long>> = row.existingAllocations
 
@@ -979,11 +982,13 @@ class LedgerRepository(
                         PostingEntity(postId, opId, account.id, amount, role.name, posted.toString(), PostingStatus.POSTED.name),
                     )
                     if (opKind == OperationKind.TRANSFER) {
-                        // Only the bank side is evidenced by this document.
+                        val pending = requireActiveKgsAccount(checkNotNull(related)).kind == AccountKind.MBANK
                         val opposite = if (amount < 0) PostingRole.TRANSFER_IN else PostingRole.TRANSFER_OUT
                         db.postingDao().insert(
                             PostingEntity("${postId}_other", opId, checkNotNull(related),
-                                CheckedMoneyMath.negateExact(amount), opposite.name, null, PostingStatus.PENDING.name),
+                                CheckedMoneyMath.negateExact(amount), opposite.name,
+                                if (pending) null else occurred.toString(),
+                                if (pending) PostingStatus.PENDING.name else PostingStatus.POSTED.name),
                         )
                     }
                     createdOps += 1
@@ -1127,7 +1132,7 @@ class LedgerRepository(
                 ),
             )
 
-            // P1-02: Serialize immutable import outcome into Receipt.resultJson!
+            if (cmd.parserVersion >= 2) com.the1shenov.sakuta.backup.ensureBackupFitsAfterImport(db)
             serializeImportReceipt(cmd.batchId, createdOps, recResult)
         }
 
